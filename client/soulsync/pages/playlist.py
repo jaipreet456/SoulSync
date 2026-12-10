@@ -1,0 +1,552 @@
+"""Apple Music playlist synchronisation."""
+
+from gi.repository import Adw, Gtk, Pango
+
+from .. import applemusic, secretstore
+from .. import formatting as fmt
+from ..widgets import Column, DataTable, StatCard, empty_state, load_image_async, run_async
+from .base import Page
+
+APPLE_TOKEN_SECRET = "apple-developer-token"
+
+MATCH_LABELS = {"existing": "In library", "existing_test": "In SoulSync-Test", "missing": "Missing",
+                None: "Checking…", "unknown": "Not checked"}
+MATCH_CSS = {"existing": "st-ok", "existing_test": "st-ok", "missing": "st-wait", None: "st-muted",
+             "unknown": "st-muted"}
+
+STATE_LABELS = {
+    "new": "Checking library", "existing": "Already have", "skipped": "Skipped", "missing": "Waiting to search",
+    "searching": "Searching", "ready": "Ready", "downloading": "Downloading", "done": "Downloaded",
+    "failed": "Failed", "not_found": "Not found", "cancelled": "Cancelled",
+}
+STATE_CSS = {
+    "existing": "st-ok", "done": "st-ok", "skipped": "st-muted", "cancelled": "st-muted", "new": "st-muted",
+    "missing": "st-wait", "ready": "st-wait", "searching": "st-active", "downloading": "st-active",
+    "failed": "st-bad", "not_found": "st-bad",
+}
+JOB_STATUS = {"running": "Running", "paused": "Paused", "completed": "Completed", "cancelled": "Cancelled"}
+
+
+def _artists(data):
+    return ", ".join(data.get("artists") or []) or data.get("artist") or ""
+
+
+class PlaylistPage(Page):
+    title = "Playlist Sync"
+    subtitle = "Apple Music → SoulSync-Test"
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.playlist = None
+        self.selected_job = None
+        self._jobs_loading = False
+        self._job_loading = False
+        self._ticks = 0
+
+        self.view_stack = Adw.ViewStack()
+        self.view_stack.add_titled_with_icon(self._build_new(), "new", "New Sync", "list-add-symbolic")
+        self.view_stack.add_titled_with_icon(self._build_jobs(), "jobs", "Sync Jobs",
+                                             "media-playlist-repeat-symbolic")
+        switcher = Adw.InlineViewSwitcher(stack=self.view_stack, halign=Gtk.Align.CENTER)
+        switcher.add_css_class("toolbar-row")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.append(switcher)
+        root.append(self.view_stack)
+        self.view_stack.set_vexpand(True)
+        self.view_stack.connect("notify::visible-child-name", lambda *_: self._refresh_jobs())
+        self.widget = root
+
+    # ----- New sync view ----- #
+
+    def _build_new(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        bar = Gtk.Box(spacing=8)
+        bar.add_css_class("toolbar-row")
+        self.url_entry = Gtk.Entry(placeholder_text="Paste a public Apple Music playlist link…", hexpand=True)
+        self.url_entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "emblem-music-symbolic")
+        self.url_entry.connect("activate", lambda e: self.load_url(e.get_text()))
+        self.load_button = Gtk.Button(label="Load playlist")
+        self.load_button.add_css_class("suggested-action")
+        self.load_button.connect("clicked", lambda *_: self.load_url(self.url_entry.get_text()))
+        self.load_spinner = Gtk.Spinner()
+        bar.append(self.url_entry)
+        bar.append(self.load_spinner)
+        bar.append(self.load_button)
+        box.append(bar)
+
+        # Header
+        header = Gtk.Box(spacing=18)
+        header.add_css_class("page-pad")
+        self.artwork = Gtk.Picture(width_request=112, height_request=112, can_shrink=True,
+                                   content_fit=Gtk.ContentFit.COVER)
+        self.artwork.add_css_class("artwork")
+        frame = Gtk.Frame(child=self.artwork, valign=Gtk.Align.START)
+        frame.add_css_class("artwork")
+        header.append(frame)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True, valign=Gtk.Align.CENTER)
+        self.pl_name = Gtk.Label(xalign=0, wrap=True)
+        self.pl_name.add_css_class("playlist-name")
+        self.pl_meta = Gtk.Label(xalign=0)
+        self.pl_meta.add_css_class("dim-label")
+        self.pl_warning = Gtk.Label(xalign=0, wrap=True, visible=False)
+        self.pl_warning.add_css_class("warning")
+        info.append(self.pl_name)
+        info.append(self.pl_meta)
+        info.append(self.pl_warning)
+        header.append(info)
+        stats = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=2, min_children_per_line=2,
+                            column_spacing=8, row_spacing=8, homogeneous=True, valign=Gtk.Align.CENTER)
+        self.s_total = StatCard("Tracks")
+        self.s_existing = StatCard("Already have", css="good")
+        self.s_missing = StatCard("Missing", css="warn")
+        self.s_selected = StatCard("Will sync", css="accent")
+        for card in (self.s_total, self.s_existing, self.s_missing, self.s_selected):
+            stats.append(card)
+        header.append(stats)
+        self.pl_header = header
+        header.set_visible(False)
+        box.append(header)
+
+        columns = [
+            Column("Sync", lambda d: d.get("selected", True), kind="check", width=60, on_toggle=self._on_toggle,
+                   resizable=False),
+            Column("#", lambda d: str(d.get("position", "")), sort=lambda d: d.get("position"), width=50,
+                   xalign=1, monospace=True),
+            Column("Title", lambda d: d["title"], sort=lambda d: d["title"].lower(), expand=True),
+            Column("Artist", _artists, sort=lambda d: _artists(d).lower(), width=200),
+            Column("Album", lambda d: d.get("album") or "", sort=lambda d: (d.get("album") or "").lower(), width=200),
+            Column("Length", lambda d: fmt.duration((d.get("duration_ms") or 0) / 1000),
+                   sort=lambda d: d.get("duration_ms"), width=70, xalign=1, monospace=True),
+            Column("In collection", lambda d: MATCH_LABELS.get(d.get("match"), ""), kind="badge", width=140,
+                   sort=lambda d: d.get("match") or "", css=lambda d: [MATCH_CSS.get(d.get("match"), "st-muted")],
+                   tooltip=lambda d: d.get("match_path") or ""),
+        ]
+        self.tracks_table = DataTable(columns, multi=False)
+        self.new_stack = Gtk.Stack()
+        self.new_stack.add_named(empty_state(
+            "media-playlist-shuffle-symbolic", "Sync an Apple Music playlist",
+            "Paste a public playlist link. SoulSync checks which songs you already have, then finds the best "
+            "available quality for the missing ones and downloads them into SoulSync-Test on the server."), "empty")
+        self.new_stack.add_named(self.tracks_table, "tracks")
+        box.append(self.new_stack)
+
+        action_bar = Gtk.ActionBar()
+        for label, mode in (("Missing only", "missing"), ("All", "all"), ("None", "none")):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _b, m=mode: self._select(m))
+            action_bar.pack_start(button)
+        self.start_button = Gtk.Button(label="Start sync", sensitive=False)
+        self.start_button.add_css_class("suggested-action")
+        self.start_button.connect("clicked", lambda *_: self._start_sync())
+        action_bar.pack_end(self.start_button)
+        self.new_action_bar = action_bar
+        action_bar.set_visible(False)
+        box.append(action_bar)
+        return box
+
+    def load_url(self, url):
+        url = (url or "").strip()
+        self.view_stack.set_visible_child_name("new")
+        self.url_entry.set_text(url)
+        try:
+            applemusic.parse_url(url)
+        except applemusic.AppleMusicError as error:
+            self.toast(str(error))
+            return
+        self.load_button.set_sensitive(False)
+        self.load_spinner.start()
+        token = secretstore.lookup(APPLE_TOKEN_SECRET)
+
+        def done(playlist):
+            self.load_button.set_sensitive(True)
+            self.load_spinner.stop()
+            self._show_playlist(playlist)
+
+        def failed(error):
+            self.load_button.set_sensitive(True)
+            self.load_spinner.stop()
+            self.toast(f"Could not load playlist: {error}")
+
+        run_async(lambda: applemusic.fetch_playlist(url, token), done, failed)
+
+    def _show_playlist(self, playlist):
+        self.playlist = playlist
+        for track in playlist["tracks"]:
+            track["selected"] = True
+            track["match"] = None
+        self.pl_name.set_text(playlist["name"])
+        meta = [playlist.get("curator") or "", f"{len(playlist['tracks'])} tracks"]
+        total_ms = sum(track.get("duration_ms") or 0 for track in playlist["tracks"])
+        if total_ms:
+            meta.append(fmt.eta(total_ms / 1000))
+        self.pl_meta.set_text(" · ".join(part for part in meta if part))
+        if playlist.get("truncated"):
+            self.pl_warning.set_text(
+                f"Apple's public page only included {len(playlist['tracks'])} of {playlist['track_count']} tracks. "
+                "Add an Apple Music developer token in Settings to read the full playlist.")
+            self.pl_warning.set_visible(True)
+        else:
+            self.pl_warning.set_visible(False)
+        self.artwork.set_paintable(None)
+        load_image_async(self.artwork, playlist.get("artwork"))
+        self.pl_header.set_visible(True)
+        self.new_action_bar.set_visible(True)
+        self.tracks_table.clear()
+        self.tracks_table.append((track["position"], track) for track in playlist["tracks"])
+        self.new_stack.set_visible_child_name("tracks")
+        self._update_counts()
+        self._check_library()
+
+    def _check_library(self):
+        playlist = self.playlist
+        payload = [{"title": t["title"], "artists": t["artists"], "album": t.get("album"),
+                    "duration_ms": t.get("duration_ms")} for t in playlist["tracks"]]
+
+        def done(result):
+            if self.playlist is not playlist:
+                return
+            for item in result.get("results") or []:
+                track = playlist["tracks"][item["index"]]
+                if item["status"] == "existing":
+                    track["match"] = "existing_test" if item.get("source") == "soulsync" else "existing"
+                    track["match_path"] = item.get("path")
+                else:
+                    track["match"] = "missing"
+                self.tracks_table.update_row(track["position"], track)
+            if result.get("library_state") not in ("ready",):
+                self.toast("The server's library index is still being built; results may be incomplete")
+            self._update_counts()
+
+        def failed(error):
+            for track in playlist["tracks"]:
+                track["match"] = "unknown"
+                self.tracks_table.update_row(track["position"], track)
+            self.toast(f"Could not check your library: {error}")
+            self._update_counts()
+
+        self.call(lambda api: api.library_match(payload), done, failed)
+
+    def _on_toggle(self, data, active):
+        data["selected"] = active
+        self._update_counts()
+
+    def _select(self, mode):
+        if not self.playlist:
+            return
+        for track in self.playlist["tracks"]:
+            if mode == "all":
+                track["selected"] = True
+            elif mode == "none":
+                track["selected"] = False
+            else:
+                track["selected"] = track.get("match") not in ("existing", "existing_test")
+            self.tracks_table.update_row(track["position"], track)
+        self._update_counts()
+
+    def _update_counts(self):
+        tracks = self.playlist["tracks"] if self.playlist else []
+        existing = sum(1 for t in tracks if t.get("match") in ("existing", "existing_test"))
+        missing = sum(1 for t in tracks if t.get("match") == "missing")
+        selected = sum(1 for t in tracks if t.get("selected") and t.get("match") not in ("existing", "existing_test"))
+        self.s_total.set_value(len(tracks))
+        self.s_existing.set_value(existing)
+        self.s_missing.set_value(missing)
+        self.s_selected.set_value(selected)
+        self.start_button.set_sensitive(selected > 0)
+        self.start_button.set_label(f"Sync {selected} track{'s' if selected != 1 else ''}" if selected
+                                    else "Start sync")
+
+    def _start_sync(self):
+        playlist = self.playlist
+        if not playlist:
+            return
+        tracks = [{
+            "title": t["title"], "artists": t["artists"], "album": t.get("album"), "duration_ms": t.get("duration_ms"),
+            "apple_id": t.get("apple_id"), "isrc": t.get("isrc"), "artwork": t.get("artwork"),
+            "track_number": t.get("track_number"), "explicit": t.get("explicit"), "selected": bool(t.get("selected")),
+        } for t in playlist["tracks"]]
+        meta = {"curator": playlist.get("curator"), "artwork": playlist.get("artwork"),
+                "storefront": playlist.get("storefront")}
+        self.start_button.set_sensitive(False)
+
+        def done(job):
+            self.toast(f"Sync started on the server: {job['name']}")
+            self.selected_job = job["id"]
+            self.view_stack.set_visible_child_name("jobs")
+            self._refresh_jobs()
+
+        def failed(error):
+            self.start_button.set_sensitive(True)
+            self.toast(f"Could not start sync: {error}")
+
+        self.call(lambda api: api.create_job(playlist["name"], playlist.get("url"), tracks, meta), done, failed)
+
+    # ----- Jobs view ----- #
+
+    def _build_jobs(self):
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=280, shrink_start_child=False)
+
+        self.jobs_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.jobs_list.add_css_class("navigation-sidebar")
+        self.jobs_list.connect("row-selected", self._on_job_selected)
+        self.jobs_list.set_placeholder(Gtk.Label(label="No sync jobs yet", margin_top=24))
+        scrolled = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, width_request=240)
+        scrolled.set_child(self.jobs_list)
+        paned.set_start_child(scrolled)
+
+        detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        head.add_css_class("page-pad")
+        title_row = Gtk.Box(spacing=10)
+        self.job_title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.job_title.add_css_class("playlist-name")
+        self.job_status = Gtk.Label()
+        self.job_status.add_css_class("badge")
+        title_row.append(self.job_title)
+        title_row.append(self.job_status)
+        head.append(title_row)
+        self.job_message = Gtk.Label(xalign=0, wrap=True)
+        self.job_message.add_css_class("dim-label")
+        head.append(self.job_message)
+
+        stats = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=8, min_children_per_line=3,
+                            column_spacing=8, row_spacing=8, homogeneous=True)
+        self.j_stats = {}
+        for key, label, css in (("total", "Total", None), ("existing", "Already have", "good"),
+                                ("missing", "Missing", "warn"), ("completed", "Downloaded", "good"),
+                                ("active", "In progress", "accent"), ("skipped", "Skipped", None),
+                                ("failed", "Failed", "bad")):
+            card = StatCard(label, css=css)
+            self.j_stats[key] = card
+            stats.append(card)
+        head.append(stats)
+        self.job_progress = Gtk.ProgressBar(show_text=True)
+        head.append(self.job_progress)
+
+        actions = Gtk.Box(spacing=6)
+        self.job_buttons = {}
+        for action, label in (("pause", "Pause"), ("resume", "Resume"), ("retry_failed", "Retry failed"),
+                              ("cancel", "Cancel"), ("delete", "Remove")):
+            button = Gtk.Button(label=label)
+            if action == "cancel":
+                button.add_css_class("destructive-action")
+            button.connect("clicked", lambda _b, a=action: self._job_action(a))
+            self.job_buttons[action] = button
+            actions.append(button)
+        head.append(actions)
+        detail.append(head)
+
+        columns = [
+            Column("#", lambda d: str(d["idx"] + 1), sort=lambda d: d["idx"], width=50, xalign=1, monospace=True),
+            Column("Title", lambda d: d["title"], sort=lambda d: d["title"].lower(), expand=True, width=220),
+            Column("Artist", _artists, sort=lambda d: _artists(d).lower(), width=170),
+            Column("State", lambda d: STATE_LABELS.get(d["state"], d["state"]), sort=lambda d: d["state"],
+                   kind="badge", width=130, css=lambda d: [STATE_CSS.get(d["state"], "st-muted")]),
+            Column("Progress", lambda d: 1.0 if d["state"] == "done" else (
+                (d.get("download") or {}).get("progress") if d["state"] == "downloading" else None),
+                   sort=lambda d: (d.get("download") or {}).get("progress", 0), kind="progress", width=110),
+            Column("Source", self._source_text, sort=self._source_text, width=150,
+                   tooltip=self._candidates_tooltip),
+            Column("Details", lambda d: d.get("detail") or "", sort=lambda d: d.get("detail") or "", width=300,
+                   tooltip=lambda d: (d.get("detail") or "") + (f"\n{d['match_path']}" if d.get("match_path") else "")),
+        ]
+        self.job_tracks = DataTable(columns, multi=False)
+        self.detail_stack = Gtk.Stack()
+        self.detail_stack.add_named(empty_state("media-playlist-repeat-symbolic", "Select a sync job",
+                                                "Jobs keep running on the server even when SoulSync is closed."),
+                                    "empty")
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(detail)
+        content.append(self.job_tracks)
+        self.detail_stack.add_named(content, "detail")
+        paned.set_end_child(self.detail_stack)
+        return paned
+
+    @staticmethod
+    def _source_text(data):
+        download = data.get("download") or {}
+        if download.get("label"):
+            return f"{download['label']} · {download.get('user', '')}"
+        candidates = data.get("candidates") or []
+        index = data.get("cand_index") or 0
+        if candidates and index < len(candidates):
+            return candidates[index].get("label") or ""
+        return ""
+
+    @staticmethod
+    def _candidates_tooltip(data):
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        lines = ["Candidates (best first):"]
+        for index, cand in enumerate(candidates):
+            marker = "▶ " if index == (data.get("cand_index") or 0) else "   "
+            lines.append(f"{marker}{cand.get('label')}  ·  {cand.get('user')}  ·  {fmt.size(cand.get('size'))}")
+        return "\n".join(lines)
+
+    def _refresh_jobs(self):
+        if self._jobs_loading:
+            return
+        self._jobs_loading = True
+
+        def done(payload):
+            self._jobs_loading = False
+            self._render_jobs(payload.get("jobs") or [], payload.get("engine_message"))
+
+        self.call(lambda api: api.jobs(), done, lambda _e: setattr(self, "_jobs_loading", False), quiet=True)
+
+    def _render_jobs(self, jobs, engine_message):
+        existing_rows = {}
+        child = self.jobs_list.get_first_child()
+        while child is not None:
+            if hasattr(child, "job_id"):
+                existing_rows[child.job_id] = child
+            child = child.get_next_sibling()
+
+        ids = [job["id"] for job in jobs]
+        for job_id, row in list(existing_rows.items()):
+            if job_id not in ids:
+                self.jobs_list.remove(row)
+                existing_rows.pop(job_id)
+
+        for position, job in enumerate(jobs):
+            row = existing_rows.get(job["id"])
+            if row is None:
+                row = Gtk.ListBoxRow()
+                row.job_id = job["id"]
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=4, margin_bottom=4)
+                row.title_label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+                row.title_label.add_css_class("heading")
+                row.sub_label = Gtk.Label(xalign=0)
+                row.sub_label.add_css_class("caption")
+                row.sub_label.add_css_class("dim-label")
+                row.bar = Gtk.ProgressBar()
+                box.append(row.title_label)
+                box.append(row.sub_label)
+                box.append(row.bar)
+                row.set_child(box)
+                self.jobs_list.insert(row, position)
+            counts = job["counts"]
+            finished = counts["existing"] + counts["completed"] + counts["failed"] + counts["skipped"] + \
+                counts.get("cancelled", 0)
+            row.title_label.set_text(job["name"])
+            row.sub_label.set_text(f"{JOB_STATUS.get(job['status'], job['status'])} · "
+                                   f"{counts['completed']} downloaded · {counts['failed']} failed")
+            row.bar.set_fraction(finished / counts["total"] if counts["total"] else 0)
+            if job["id"] == self.selected_job and self.jobs_list.get_selected_row() is not row:
+                self.jobs_list.select_row(row)
+
+        if self.selected_job is None and jobs:
+            first = self.jobs_list.get_row_at_index(0)
+            if first is not None:
+                self.jobs_list.select_row(first)
+        self._engine_message = engine_message
+
+    def _on_job_selected(self, _listbox, row):
+        if row is None:
+            return
+        if self.selected_job != row.job_id:
+            self.selected_job = row.job_id
+            self.job_tracks.clear()
+        self.detail_stack.set_visible_child_name("detail")
+        self._refresh_job()
+
+    def _refresh_job(self):
+        job_id = self.selected_job
+        if job_id is None or self._job_loading:
+            return
+        self._job_loading = True
+
+        def done(job):
+            self._job_loading = False
+            if job_id != self.selected_job:
+                return
+            self._render_job(job)
+
+        def failed(error):
+            self._job_loading = False
+            if getattr(error, "status", None) == 404:
+                self.selected_job = None
+                self.detail_stack.set_visible_child_name("empty")
+
+        self.call(lambda api: api.job(job_id), done, failed, quiet=True)
+
+    def _render_job(self, job):
+        counts = job["counts"]
+        self.job_title.set_text(job["name"])
+        status = job["status"]
+        self.job_status.set_text(JOB_STATUS.get(status, status))
+        for css in ("st-ok", "st-active", "st-wait", "st-muted", "st-bad"):
+            self.job_status.remove_css_class(css)
+        self.job_status.add_css_class({"running": "st-active", "paused": "st-wait", "completed": "st-ok"}
+                                      .get(status, "st-muted"))
+        active = counts["searching"] + counts["downloading"] + counts["pending"]
+        values = {"total": counts["total"], "existing": counts["existing"], "missing": counts["missing"],
+                  "completed": counts["completed"], "active": active, "skipped": counts["skipped"],
+                  "failed": counts["failed"]}
+        for key, value in values.items():
+            self.j_stats[key].set_value(value)
+        to_get = counts["missing"]
+        done_count = counts["completed"] + counts["failed"] + counts.get("cancelled", 0)
+        self.job_progress.set_fraction(done_count / to_get if to_get else 1.0)
+        self.job_progress.set_text(f"{counts['completed']} of {to_get} missing tracks downloaded"
+                                   + (f" · {counts['failed']} failed" if counts["failed"] else ""))
+        message = getattr(self, "_engine_message", None)
+        source = job.get("source_url") or ""
+        self.job_message.set_text(message or (f"Source: {source}" if source else ""))
+
+        self.job_buttons["pause"].set_visible(status == "running")
+        self.job_buttons["resume"].set_visible(status in ("paused", "completed"))
+        self.job_buttons["retry_failed"].set_sensitive(counts["failed"] + counts.get("cancelled", 0) > 0)
+        self.job_buttons["cancel"].set_visible(status in ("running", "paused"))
+        self.job_buttons["delete"].set_visible(status in ("cancelled", "completed"))
+        self.job_tracks.set_rows((track["id"], track) for track in job.get("tracks") or [])
+
+    def _job_action(self, action):
+        job_id = self.selected_job
+        if job_id is None:
+            return
+        if action in ("cancel", "delete"):
+            dialog = Adw.AlertDialog(
+                heading="Cancel this sync?" if action == "cancel" else "Remove this job?",
+                body=("Active downloads for this playlist will be stopped. Files already downloaded are kept."
+                      if action == "cancel" else
+                      "The job is removed from the list. Downloaded files are kept in SoulSync-Test."))
+            dialog.add_response("no", "Keep")
+            dialog.add_response("yes", "Cancel sync" if action == "cancel" else "Remove")
+            dialog.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.connect("response", lambda _d, response: response == "yes" and self._do_job_action(job_id, action))
+            dialog.present(self.window)
+            return
+        self._do_job_action(job_id, action)
+
+    def _do_job_action(self, job_id, action):
+        def done(_result):
+            if action == "delete":
+                self.selected_job = None
+                self.detail_stack.set_visible_child_name("empty")
+            self._refresh_jobs()
+            self._refresh_job()
+
+        self.call(lambda api: api.job_action(job_id, action), done)
+
+    # ----- Lifecycle ----- #
+
+    def on_show(self):
+        self._refresh_jobs()
+
+    def on_tick(self):
+        self._ticks += 1
+        if self.view_stack.get_visible_child_name() == "jobs":
+            if self._ticks % 2 == 0:
+                self._refresh_job()
+            if self._ticks % 4 == 0:
+                self._refresh_jobs()
+
+    def on_connection_changed(self, connected):
+        if connected:
+            self._refresh_jobs()
+            if self.playlist and any(t.get("match") in (None, "unknown") for t in self.playlist["tracks"]):
+                self._check_library()

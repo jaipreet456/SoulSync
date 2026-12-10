@@ -1,0 +1,77 @@
+# --- Machine-specific / personal (never commit) ---
+# generated server script, personal notes, sensitive-pattern list
+/local/
+*.local.*
+.env
+.env.*
+
+# --- Secrets and keys ---
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+soulsync_tunnel*
+soulsync_deploy*
+token
+*.token
+*.secret
+.*.secret
+
+# --- Personal data: databases, caches, logs, app state ---
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+library-cache.json
+settings.json
+bridge.log
+*.log
+
+# --- Music and media (never publish audio) ---
+*.flac
+*.mp3
+*.m4a
+*.aac
+*.alac
+*.ogg
+*.opus
+*.wav
+*.aif
+*.aiff
+*.ape
+*.wv
+*.dsf
+*.dff
+*.mp4
+*.mkv
+*.webm
+*.lrc
+SoulSync-Test/
+.incoming/
+.quarantine/
+
+# --- Saved web pages / fixtures fetched from the internet ---
+*.html
+!client/**/*.html
+
+# --- Python / tooling ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+/build/
+/dist/
+*.egg-info/
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

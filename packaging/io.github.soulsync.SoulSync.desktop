@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SoulSync
+Comment=Search Soulseek and sync Apple Music playlists through your server
+Exec=soulsync
+Icon=io.github.soulsync.SoulSync
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=soulseek;nicotine;music;playlist;flac;
+StartupWMClass=io.github.soulsync.SoulSync

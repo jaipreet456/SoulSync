@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Developer tool: drive the client against a dev bridge and save PNG snapshots of each page.
+
+    SOULSYNC_TOKEN=... SOULSYNC_DIRECT_URL=http://127.0.0.1:47811 \\
+        python3 scripts/snapshot_ui.py OUTPUT_DIR [PLAYLIST_HTML]
+"""
+
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "client"))
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import GLib, Graphene, Gtk  # noqa: E402
+
+from soulsync import applemusic  # noqa: E402
+from soulsync.app import SoulSyncApp  # noqa: E402
+
+
+def save_png(window, path):
+    widget = window
+    width, height = widget.get_width(), widget.get_height()
+    paintable = Gtk.WidgetPaintable.new(widget)
+    snapshot = Gtk.Snapshot()
+    paintable.snapshot(snapshot, width, height)
+    node = snapshot.to_node()
+    if node is None:
+        print("empty node for", path)
+        return
+    texture = window.get_renderer().render_texture(node, Graphene.Rect().init(0, 0, width, height))
+    texture.save_to_png(path)
+    print("saved", path, flush=True)
+    for name, page in window.pages.items():
+        minimum = page.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        if minimum > 900:
+            print(f"  wide page {name}: min width {minimum}", flush=True)
+
+
+def main():
+    out = sys.argv[1]
+    playlist_html = sys.argv[2] if len(sys.argv) > 2 else None
+    os.makedirs(out, exist_ok=True)
+    app = SoulSyncApp()
+    steps = []
+
+    def step(delay, func):
+        steps.append((delay, func))
+
+    def win():
+        return app.window
+
+    step(3, lambda: save_png(win(), f"{out}/01-dashboard.png"))
+    step(0.5, lambda: win().navigate("search").run_search("radiohead nude"))
+    step(7, lambda: save_png(win(), f"{out}/02-search.png"))
+    step(0.5, lambda: win().pages["search"]._select_best())
+    step(0.5, lambda: win().pages["search"]._download())
+    step(1, lambda: win().navigate("downloads"))
+    step(4, lambda: save_png(win(), f"{out}/03-downloads.png"))
+
+    if playlist_html:
+        def show_playlist():
+            page = win().navigate("playlist")
+            playlist = applemusic.parse_page(open(playlist_html, encoding="utf-8").read())
+            playlist.update({"url": "https://music.apple.com/us/playlist/x/pl.test", "storefront": "us"})
+            playlist["tracks"] = playlist["tracks"][:12]
+            playlist["tracks"].insert(0, {"title": "Nude", "artists": ["Radiohead"], "artist": "Radiohead",
+                                          "album": "In Rainbows", "duration_ms": 12000, "position": 0})
+            playlist["artwork"] = None
+            page._show_playlist(playlist)
+        step(0.5, show_playlist)
+        step(4, lambda: save_png(win(), f"{out}/04-playlist.png"))
+        step(0.5, lambda: win().pages["playlist"]._start_sync())
+        step(14, lambda: save_png(win(), f"{out}/05-playlist-job.png"))
+
+    step(0.5, lambda: win().navigate("library"))
+    step(3, lambda: save_png(win(), f"{out}/06-library.png"))
+    step(0.5, lambda: win().navigate("settings"))
+    step(3, lambda: save_png(win(), f"{out}/07-settings.png"))
+    step(0.5, lambda: win().navigate("downloads"))
+    step(3, lambda: save_png(win(), f"{out}/08-downloads-later.png"))
+    step(1, app.quit)
+
+    def run_steps(index=0):
+        if index >= len(steps):
+            return False
+        delay, func = steps[index]
+
+        def fire():
+            try:
+                func()
+            except Exception as error:  # pylint: disable=broad-except
+                import traceback
+                traceback.print_exc()
+                print("step failed:", error, flush=True)
+            run_steps(index + 1)
+            return False
+
+        GLib.timeout_add(int(delay * 1000), fire)
+        return False
+
+    app.connect("activate", lambda *_: run_steps())
+    app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    main()

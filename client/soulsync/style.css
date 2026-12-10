@@ -1,0 +1,154 @@
+/* SoulSync — styles layered on libadwaita (works in light and dark mode) */
+
+/* Sidebar */
+.navigation-sidebar row {
+  padding: 8px 10px;
+  border-radius: 9px;
+}
+.sidebar-brand {
+  font-weight: 800;
+  font-size: 1.15em;
+  letter-spacing: 0.02em;
+}
+.sidebar-subtitle {
+  font-size: 0.82em;
+  opacity: 0.6;
+}
+.conn-dot {
+  min-width: 9px;
+  min-height: 9px;
+  border-radius: 99px;
+  background: alpha(currentColor, 0.35);
+}
+.conn-dot.connected { background: var(--success-color, #26a269); }
+.conn-dot.connecting { background: var(--warning-color, #cd9309); }
+.conn-dot.error { background: var(--error-color, #c01c28); }
+.conn-footer {
+  padding: 10px 14px 14px 14px;
+  font-size: 0.85em;
+}
+
+/* Page headings */
+.page-title {
+  font-size: 1.6em;
+  font-weight: 800;
+}
+.page-subtitle {
+  opacity: 0.65;
+}
+.page-pad {
+  padding: 18px 22px;
+}
+
+/* Hero quick actions on the dashboard */
+.hero {
+  padding: 22px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, alpha(var(--accent-bg-color, #3584e4), 0.18), alpha(#9141ac, 0.14));
+}
+.hero-title {
+  font-size: 1.9em;
+  font-weight: 800;
+}
+.hero entry, .hero .search-big {
+  min-height: 42px;
+  font-size: 1.05em;
+}
+
+/* Cards */
+.info-card {
+  padding: 16px;
+  min-width: 260px;
+}
+.card-icon {
+  opacity: 0.7;
+}
+.stat-card {
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: alpha(currentColor, 0.05);
+  min-width: 110px;
+}
+.stat-value {
+  font-size: 1.6em;
+  font-weight: 800;
+  font-feature-settings: "tnum";
+}
+.stat-label {
+  font-size: 0.85em;
+  opacity: 0.65;
+}
+.stat-card.good .stat-value { color: var(--success-color, #26a269); }
+.stat-card.warn .stat-value { color: var(--warning-color, #cd9309); }
+.stat-card.bad .stat-value { color: var(--error-color, #c01c28); }
+.stat-card.accent .stat-value { color: var(--accent-color, #3584e4); }
+
+/* Tables */
+.data-table {
+  background: transparent;
+}
+.data-table > header > button {
+  font-weight: 700;
+  font-size: 0.85em;
+  padding: 6px 8px;
+}
+.data-table > listview > row {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+.data-table > listview > row > cell {
+  padding: 4px 8px;
+}
+.numeric {
+  font-feature-settings: "tnum";
+}
+.cell-progress {
+  min-width: 90px;
+}
+.cell-progress text {
+  font-size: 0.8em;
+}
+
+/* Badges */
+.badge {
+  font-size: 0.78em;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: alpha(currentColor, 0.1);
+}
+.q-dsd { background: alpha(#9141ac, 0.22); color: #c061cb; }
+.q-hires { background: alpha(#e5a50a, 0.22); color: #c88800; }
+.q-lossless { background: alpha(#2190a4, 0.2); color: #1c8ba0; }
+.q-lossy { background: alpha(currentColor, 0.1); }
+.q-bad, .q-flagged { background: alpha(#c01c28, 0.18); color: #e01b24; }
+.q-unknown { background: alpha(currentColor, 0.08); }
+
+.st-ok { background: alpha(#26a269, 0.2); color: #26a269; }
+.st-active { background: alpha(#3584e4, 0.2); color: #3584e4; }
+.st-wait { background: alpha(#cd9309, 0.2); color: #b07d00; }
+.st-bad { background: alpha(#c01c28, 0.18); color: #e01b24; }
+.st-muted { background: alpha(currentColor, 0.08); opacity: 0.8; }
+
+/* Playlist header */
+.artwork {
+  border-radius: 12px;
+}
+.playlist-name {
+  font-size: 1.5em;
+  font-weight: 800;
+}
+
+/* Misc */
+.toolbar-row {
+  padding: 8px 14px;
+}
+.filter-bar {
+  padding: 6px 14px;
+  border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.space-bar levelbar block.filled { border-radius: 4px; }
+.log-view {
+  font-family: monospace;
+  font-size: 0.85em;
+}

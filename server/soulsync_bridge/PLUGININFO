@@ -1,0 +1,4 @@
+Version = "1.0.0"
+Authors = ["SoulSync"]
+Name = "SoulSync Bridge"
+Description = "Private, localhost-only API that lets the SoulSync desktop app search Soulseek, queue downloads into the SoulSync destination folder and run playlist synchronisation jobs through this Nicotine+ instance.\n\nThe API listens on 127.0.0.1 only and requires a token; it is meant to be reached through an SSH tunnel. Settings and data are kept in ~/.local/share/soulsync (Nicotine+'s own settings are not modified)."
