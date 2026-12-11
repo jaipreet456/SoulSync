@@ -4,6 +4,9 @@ All notable changes to SoulSync are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Documentation
+- Added `docs/TROUBLESHOOTING.md`: diagnosing and fixing "Online but zero search results" (stale Soulseek server registration; fixed by Disconnect → Connect, no restart). Linked from the README and the architecture notes.
+
 ### Fixed
 - Desktop launcher failed with `Failed to execute child process "soulsync"` when the graphical session's PATH does not include `~/.local/bin` (e.g. Hyprland started without a login shell). `packaging/install.sh` now writes the wrapper's absolute path into the desktop entry's `Exec` and `TryExec`. Re-run the installer to apply.
 - The SSH connection is now closed cleanly when the app is ended by SIGTERM, SIGHUP or SIGINT (logout, shutdown, `kill`, Ctrl+C); before, the SSH master and its control socket could be left running.

@@ -45,6 +45,7 @@ The server part is a Nicotine+ plugin (`server/soulsync_bridge`). It uses Nicoti
 - A lossless file made from a modern **MP3 V0** can't be detected as fake. Lower-bitrate and 320 kbps transcodes, upsampled "hi-res" and 16-bit-padded files can.
 - Apple Music pages may embed only the first ~100 tracks of very long playlists. The app warns you; an Apple MusicKit developer token (Settings → Apple Music) fetches the rest for catalog playlists.
 - Soulseek availability varies. A track marked "not found" may succeed with *Retry failed* later.
+- If every search comes back empty while Nicotine+ shows Online, see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Development
 

@@ -1,0 +1,69 @@
+# Troubleshooting
+
+Problems seen with real deployments, how they were diagnosed, and what fixed them. Every check here is read-only unless it says otherwise.
+
+## Searches return nothing although Nicotine+ shows "Online"
+
+### Symptoms
+
+All of these appear together:
+
+- Global searches return **zero results**, in SoulSync and in Nicotine+ itself, even for very common terms.
+- Downloads stay **Queued**, or end as *File not shared*. Nothing starts transferring.
+- Upload and download speeds in the Nicotine+ status bar stay at **0 B/s**.
+- Users' shares you browsed earlier still display, but those tabs show the listing received when they were opened, not a fresh one.
+- The status bar still says **Online**, and SoulSync's dashboard shows Soulseek online.
+
+The common thread: everything **your client starts** works (logging in, sending searches, opening connections to other users), but nothing **another user starts** reaches you. Search results, a queued download starting, and someone downloading from you all depend on the other user contacting you.
+
+### Diagnosis
+
+1. **Rule out SoulSync.** In SoulSync, a search with no results also shows zero *dropped* results (video, non-audio, filtered). If the same search is empty in Nicotine+'s own Search tab, the problem is not in the bridge. The bridge only reads result messages that Nicotine+ has already received.
+2. **Ask the server how it lists you.** Open a private chat with your own username and type `/ip <your username>`. This is a built-in Nicotine+ command, so nothing is sent as a chat message. Nicotine+ asks the Soulseek server for your address, the same lookup other users make before contacting you.
+   - `IP address of user …: <your public IP>, port <your listening port>`: the server's record is fine.
+   - `Cannot retrieve the IP of user …, since this user is offline`: the server returned `0.0.0.0`, meaning it tells other users you are offline. In Nicotine+ 3.3.10 that message is printed only for a `0.0.0.0` reply. The client code expects a real address when you look up your own name.
+3. **Optional: watch the connection log.** Right-click the Log pane → *Log Categories*, tick **[Debug] Connections** and **[Debug] Messages**, run one search, wait 30–40 seconds, then untick both again. That restores the previous setting.
+   - A healthy client logs `Received indirect connection request … from user …` and/or `Incoming connection from address …`, followed by `IN: <P - FileSearchResponse>`.
+   - In this failure, none of those lines appear, while lines about your client sending its own results to other people (`Sending message of type … FileSearchResponse to user …`) continue normally.
+   - The log contains other users' names and IP addresses. Treat it as private.
+4. **Rule out the connection cap.** The number next to the network icon in the Nicotine+ status bar is its internal socket count. Nicotine+ 3.3.10 behaves badly near its cap of 3072 (fixed in 3.3.11). A small number rules this out.
+
+### Cause
+
+**Hypothesis, supported by the fix:** after a very long-lived server session (in the observed case about eight weeks without a reconnect), the Soulseek server's record of the account went stale. It reported the account as offline (`0.0.0.0`) to other users while the client's own connection kept working. Other clients stop as soon as the server says a user is offline: they don't connect directly, and they don't ask the server to relay a connection.
+
+It hits hardest when the listening port is **closed** (no port forwarding and no working UPnP). Then every connection from another user has to come through the server's relay, and the relay depends on the server listing you correctly. Why the server lost the record isn't known; a fresh login cleared it.
+
+### Fix: reconnect to the server (no restart)
+
+1. **Recommended:** in the Downloads tab, select all → **Pause**. After a reconnect, Nicotine+ automatically retries every download marked *User logged off*. That includes queued items and ones that ended as *File not shared*. Paused downloads are left alone.
+2. Nicotine+ main menu → **Disconnect**. Wait until the status bar shows Offline.
+3. Main menu → **Connect**.
+
+What this does in Nicotine+ 3.3.10:
+
+- It closes the session with the Soulseek server and every peer connection, then logs in again with the saved credentials. The configuration is not changed.
+- It re-opens the listening port and re-registers it with the server (`SetWaitPort`). The public IP shown in Preferences → Network is refreshed from the new login.
+- Uploads in progress end as *User logged off*; other users re-request them. Chat rooms are rejoined, and private messages received while offline are delivered after login.
+- The UPnP warning (*No UPnP devices found*) appears again if UPnP is unavailable. It is harmless.
+- **SoulSync Bridge is unaffected.** The plugin stays loaded, its API keeps running, and its token and settings are untouched. The desktop app briefly shows Soulseek as offline. A bridge search running at that moment is lost.
+
+### Verify
+
+- `/ip <your username>` now returns your public IP and listening port.
+- A global search for a common term returns results within about 30 seconds, in Nicotine+ and in SoulSync.
+- The paused downloads are still paused. Resume them yourself when you want them.
+
+### Ruled out in the observed case
+
+- **SoulSync Bridge:** its only hook reads incoming result messages. It does not change outgoing searches, filters or Nicotine+ settings, and the native Nicotine+ search failed the same way.
+- **Search filters, ignored users, excluded phrases:** these act on results that arrive, and none arrived.
+- **The server connection itself:** traffic kept flowing both ways, and other users' searches kept reaching the client.
+- **Outbound network, firewall, connection tracking:** outbound TCP to arbitrary ports worked, and connections the client opened succeeded.
+- **The Nicotine+ 3.3.10 socket-cap bug:** the status-bar count was about 5.
+- **The distributed-network fixes in Nicotine+ 3.3.11:** they concern relaying *other people's* searches, not receiving your own results.
+
+### Prevention
+
+- If searches suddenly come back empty after weeks of uptime, run the `/ip` check first. A Disconnect → Connect is quick and leaves the configuration untouched.
+- Opening the listening port on the router lets other users connect directly. That makes the client less dependent on the server's relay, but it is a router change and is up to the server's owner.

@@ -108,6 +108,7 @@ Track states: `pending → have (already in the library) | searching → downloa
 - **Nicotine+ (and so the bridge) only runs while its desktop session is alive**, for example an xrdp login. After a reboot with no login, neither Nicotine+ nor SoulSync runs.
 - Apple Music public pages may embed only the first ~100 tracks of very long playlists. The app warns about this, and an official MusicKit developer token (Settings → Apple Music) fetches the whole list. Personal `pl.u-` playlists can only be read from the page.
 - Soulseek availability changes from minute to minute. "Not found" often succeeds on a retry later.
+- The bridge reports Soulseek as online from Nicotine+'s own login state. It can't detect a stale server-side registration, where searches return nothing although Nicotine+ shows Online. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 - Tag data from peers is unreliable. Playlist downloads are named from Apple's metadata; manual downloads from the file's tags, falling back to the remote folder names.
 
 ## 8. Development and tests
