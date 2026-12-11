@@ -4,6 +4,10 @@ All notable changes to SoulSync are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+- Desktop launcher failed with `Failed to execute child process "soulsync"` when the graphical session's PATH does not include `~/.local/bin` (e.g. Hyprland started without a login shell). `packaging/install.sh` now writes the wrapper's absolute path into the desktop entry's `Exec` and `TryExec`. Re-run the installer to apply.
+- The SSH connection is now closed cleanly when the app is ended by SIGTERM, SIGHUP or SIGINT (logout, shutdown, `kill`, Ctrl+C); before, the SSH master and its control socket could be left running.
+
 ## [1.0.0] — release candidate, not yet released
 
 First complete version: deployed to the reference server and connection-tested; awaiting real-world testing before release.

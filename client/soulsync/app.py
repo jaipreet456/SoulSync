@@ -1,13 +1,14 @@
 """SoulSync GTK application."""
 
 import os
+import signal
 import sys
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import APP_ID, __version__  # noqa: E402
 from .config import ClientConfig  # noqa: E402
@@ -52,4 +53,14 @@ class SoulSyncApp(Adw.Application):
 
 def main():
     app = SoulSyncApp()
+    # Quit through the main loop on SIGTERM/SIGHUP/SIGINT (logout, shutdown, kill, Ctrl+C) so that
+    # sys.exit() runs the atexit hooks that stop the SSH connection. The default handlers would end
+    # the process at once and leave the SSH master and its control socket behind.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, _quit_on_signal, app)
     return app.run(sys.argv)
+
+
+def _quit_on_signal(app):
+    app.quit()
+    return GLib.SOURCE_REMOVE

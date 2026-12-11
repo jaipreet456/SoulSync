@@ -30,7 +30,14 @@ cat > "$BIN" <<SH
 PYTHONPATH="$APP_DIR\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -m soulsync "\$@"
 SH
 chmod +x "$BIN"
-install -m 644 "$ROOT/packaging/io.github.soulsync.SoulSync.desktop" "$DESKTOP"
+# Absolute Exec path: graphical sessions often do not have ~/.local/bin on PATH, so a bare
+# "soulsync" makes launchers fail with 'Failed to execute child process "soulsync"'.
+case "$BIN" in *[[:space:]\"\'\\\`\$]*)
+    echo "Refusing to write a desktop entry for an unusual path: $BIN" >&2; exit 1 ;;
+esac
+sed -e "s|^Exec=soulsync|Exec=$BIN|" -e "/^Exec=/i TryExec=$BIN" \
+    "$ROOT/packaging/io.github.soulsync.SoulSync.desktop" > "$DESKTOP.tmp"
+chmod 644 "$DESKTOP.tmp" && mv -f "$DESKTOP.tmp" "$DESKTOP"
 install -m 644 "$ROOT/packaging/io.github.soulsync.SoulSync.svg" "$ICON"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$(dirname "$DESKTOP")" || true
 gtk-update-icon-cache -q -t "$(dirname "$(dirname "$(dirname "$ICON")")")" 2>/dev/null || true
