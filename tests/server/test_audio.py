@@ -108,3 +108,23 @@ def test_match_candidate_prefers_quality_then_availability():
     s_cd = audio.match_candidate(TRACK, cd, SETTINGS)[0]
     s_cdq = audio.match_candidate(TRACK, cd_queued, SETTINGS)[0]
     assert s_hires > s_cd > s_cdq
+
+
+def test_match_candidate_respects_version_markers():
+    taylor = {"title": "Love Story (Taylor's Version)", "artists": ["Taylor Swift"], "duration_ms": 240_000}
+    original = result("Music\\Taylor Swift\\Fearless\\03 - Love Story.flac")
+    assert audio.match_candidate(taylor, original, SETTINGS)[0] is None
+    tv = result("Music\\Taylor Swift\\Fearless (Taylor's Version)\\03 - Love Story (Taylor's Version).flac")
+    assert audio.match_candidate(taylor, tv, SETTINGS)[0] is not None
+    plain = {"title": "Love Story", "artists": ["Taylor Swift"], "duration_ms": 240_000}
+    assert audio.match_candidate(plain, tv, SETTINGS)[0] is None
+    radio = result("Music\\Radiohead\\Single\\Nude (Radio Edit).flac")
+    assert audio.match_candidate(TRACK, radio, SETTINGS)[0] is None
+    # The marker may come from the folder only
+    live = {"title": "Nude - Live", "artists": ["Radiohead"], "duration_ms": 240_000}
+    in_live_folder = result("Music\\Radiohead\\Live at the Basement\\03 Nude.flac")
+    assert audio.match_candidate(live, in_live_folder, SETTINGS)[0] is not None
+    # Another master is acceptable but ranked lower
+    remaster = result("Music\\Radiohead\\In Rainbows\\03 - Nude (2017 Remaster).flac")
+    plain_file = result("Music\\Radiohead\\In Rainbows\\03 - Nude.flac")
+    assert audio.match_candidate(TRACK, remaster, SETTINGS)[0] < audio.match_candidate(TRACK, plain_file, SETTINGS)[0]

@@ -7,19 +7,21 @@ from ..widgets import Column, DataTable, empty_state, quality_css
 from .base import Page
 
 STATUS_LABELS = {
-    "waiting_space": "Waiting for space", "queued": "Queued", "downloading": "Downloading", "paused": "Paused",
+    "waiting_space": "Waiting for space", "waiting_drive": "Waiting for drive", "queued": "Queued",
+    "downloading": "Downloading", "paused": "Paused",
     "retrying": "Retrying", "processing": "Verifying", "completed": "Completed", "rejected": "Rejected",
     "failed": "Failed", "cancelled": "Cancelled",
 }
 STATUS_CSS = {
     "downloading": "st-active", "processing": "st-active", "queued": "st-wait", "waiting_space": "st-wait",
+    "waiting_drive": "st-wait",
     "retrying": "st-wait", "paused": "st-muted", "completed": "st-ok", "rejected": "st-bad", "failed": "st-bad",
     "cancelled": "st-muted",
 }
 FILTERS = {
     "all": None,
     "active": {"downloading", "processing"},
-    "queued": {"queued", "waiting_space", "retrying", "paused"},
+    "queued": {"queued", "waiting_space", "waiting_drive", "retrying", "paused"},
     "completed": {"completed"},
     "failed": {"failed", "rejected", "cancelled"},
 }
@@ -246,7 +248,7 @@ class DownloadsPage(Page):
         self.buttons["resume"].set_sensitive("paused" in statuses)
         self.buttons["retry"].set_sensitive(bool(statuses & {"failed", "cancelled"}))
         self.buttons["cancel"].set_sensitive(bool(statuses & {"queued", "downloading", "retrying", "paused",
-                                                              "waiting_space"}))
+                                                              "waiting_space", "waiting_drive"}))
         self.buttons["remove"].set_sensitive(bool(statuses & {"completed", "failed", "cancelled", "rejected"}))
 
     def _action(self, action, ids=None):

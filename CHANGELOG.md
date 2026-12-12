@@ -4,6 +4,25 @@ All notable changes to SoulSync are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+- **Unified library across drives.** Any number of library folders, on any number of drives (e.g. the existing collection on an SSD and a music folder on an HDD), form one library: one artist list, one album list, one track list, combined statistics and one search. Every track keeps its real location — drive (SSD / HDD, detected from the kernel; renameable) and full path — shown in the Library's new *Storage* column and track details panel.
+- **Drive identity.** Every library folder and the download destination are tied to the filesystem UUID they were configured on. A folder on an unavailable drive is never scanned or written to: an unmounted drive's empty mount point is recognised as "drive unavailable", downloads wait (*Waiting for drive*; transfers already in Nicotine+ are paused and resumed) and the drive's tracks keep their records, stay visible and still count as already in the library.
+- **Library index in SQLite** (`library_roots`, `library_tracks` tables, added alongside the existing ones). Rescans read tags only for new or changed files; removed files are marked missing (forgotten after 30 days); files moved between folders or drives keep their record; a folder that suddenly looks (almost) empty is flagged *check needed* and nothing is marked removed until a rescan is accepted. Drives are re-checked every 30 s and rescanned when they come back; full rescans every 6 h (setting `rescan_interval_h`).
+- **Cross-drive duplicate detection** for playlists and manual search: every check covers all drives, whatever the download destination. ISRC (read from tags and from Apple Music) is a strong signal. Results are *Already in library · SSD/HDD*, *Possible match* (shown with the reason; never downloaded automatically — *Download anyway* or *Mark as in library*), or missing. Manual search shows a *Library* column and asks before downloading a file you already have.
+- A recording that is already being searched for or downloaded (another playlist, a manual download) is not started a second time.
+- Settings → *Library folders*: add or remove library folders from the app (validated; folders are only ever read).
+- API: `GET /api/library/albums`, `GET /api/library/track/<id>`, `POST /api/jobs/<id>/tracks/<track>/action`; library endpoints take `artist`, `album`, `q`, `location`. `API_VERSION` is now 2 (app and bridge must be updated together).
+
+### Changed
+- **Version-aware matching.** Titles are split into a base title and version markers. Live, demo, acoustic, remix, radio edit, extended, instrumental, re-recorded, *Taylor's Version* and similar are different recordings and never match each other. Remasters and editions are now kept apart too: a different remaster (or remaster year) or edition is a *Possible match*, not a duplicate. Markers are read only from bracketed / " - " annotations, so a song called "Live Forever" has none. ISRC and duration never override a conflicting marker. Different formats of the same recording (MP3 / FLAC / DSD) still count as the same track.
+- Download candidates are checked with the same markers (e.g. the original is never downloaded for a *Taylor's Version* track; a radio edit is not taken for the album version).
+- The Library page no longer switches between "My collection" and "SoulSync-Test": it shows everything together, with an Artists / Albums sidebar. The Dashboard shows combined totals and each drive's state and free space.
+- The destination folder is created only if its parent exists (a missing parent usually means an unmounted drive).
+- `library-cache.json` is no longer used (left in place, untouched).
+
+### Fixed
+- "Song (Remastered Version)" no longer counts as a different song from "Song" only because of the word *version*; "Song (Re-Recorded)" is no longer treated as the original.
+
 ### Documentation
 - Added `docs/TROUBLESHOOTING.md`: diagnosing and fixing "Online but zero search results" (stale Soulseek server registration; fixed by Disconnect → Connect, no restart). Linked from the README and the architecture notes.
 

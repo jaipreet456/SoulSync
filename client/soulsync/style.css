@@ -129,6 +129,9 @@
 .st-wait { background: alpha(#cd9309, 0.2); color: #b07d00; }
 .st-bad { background: alpha(#c01c28, 0.18); color: #e01b24; }
 .st-muted { background: alpha(currentColor, 0.08); opacity: 0.8; }
+.track-details { border-top: 1px solid alpha(currentColor, 0.12); }
+.loc-ssd { background: alpha(#3584e4, 0.18); color: #3584e4; }
+.loc-hdd { background: alpha(#9141ac, 0.18); color: #a347ba; }
 
 /* Playlist header */
 .artwork {

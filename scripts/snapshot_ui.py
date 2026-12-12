@@ -61,23 +61,46 @@ def main():
     step(1, lambda: win().navigate("downloads"))
     step(4, lambda: save_png(win(), f"{out}/03-downloads.png"))
 
-    if playlist_html:
-        def show_playlist():
-            page = win().navigate("playlist")
+    def show_playlist():
+        page = win().navigate("playlist")
+        if playlist_html:
             playlist = applemusic.parse_page(open(playlist_html, encoding="utf-8").read())
-            playlist.update({"url": "https://music.apple.com/us/playlist/x/pl.test", "storefront": "us"})
             playlist["tracks"] = playlist["tracks"][:12]
-            playlist["tracks"].insert(0, {"title": "Nude", "artists": ["Radiohead"], "artist": "Radiohead",
-                                          "album": "In Rainbows", "duration_ms": 12000, "position": 0})
-            playlist["artwork"] = None
-            page._show_playlist(playlist)
-        step(0.5, show_playlist)
-        step(4, lambda: save_png(win(), f"{out}/04-playlist.png"))
-        step(0.5, lambda: win().pages["playlist"]._start_sync())
-        step(14, lambda: save_png(win(), f"{out}/05-playlist-job.png"))
+        else:
+            playlist = {"name": "Snapshot playlist", "curator": "SoulSync", "tracks": []}
+        playlist.update({"url": "https://music.apple.com/us/playlist/x/pl.test", "storefront": "us"})
+        extra = [("Supermarket Flowers", "Ed Sheeran", "÷ (Deluxe)"), ("Nude", "Radiohead", "In Rainbows"),
+                 ("Airbag (Remastered 2017)", "Radiohead", "OK Computer OKNOTOK"),
+                 ("Alison - Live", "Slowdive", "Live"), ("Tag Title", "Tag Artist", "Tag Album")]
+        for position, (title, artist, album) in enumerate(extra):
+            playlist["tracks"].insert(position, {"title": title, "artists": [artist], "artist": artist,
+                                                 "album": album, "duration_ms": 12000, "position": position})
+        for position, track in enumerate(playlist["tracks"]):
+            track["position"] = position
+        playlist["artwork"] = None
+        page._show_playlist(playlist)
+
+    step(0.5, show_playlist)
+    step(4, lambda: save_png(win(), f"{out}/04-playlist.png"))
+    step(0.5, lambda: win().pages["playlist"]._start_sync())
+    step(14, lambda: save_png(win(), f"{out}/05-playlist-job.png"))
+
+    def select_possible():
+        page = win().pages["playlist"]
+        for index in range(page.job_tracks.sort_model.get_n_items()):
+            if page.job_tracks.sort_model.get_item(index).data["state"] == "possible":
+                page.job_tracks.selection.select_item(index, True)
+                break
+
+    step(0.5, select_possible)
+    step(2, lambda: save_png(win(), f"{out}/05b-possible-match.png"))
 
     step(0.5, lambda: win().navigate("library"))
     step(3, lambda: save_png(win(), f"{out}/06-library.png"))
+    step(0.5, lambda: win().pages["library"].tracks_table.selection.select_item(0, True))
+    step(2, lambda: save_png(win(), f"{out}/06b-library-details.png"))
+    step(0.5, lambda: win().pages["library"].toggles.set_active_name("albums"))
+    step(2, lambda: save_png(win(), f"{out}/06c-library-albums.png"))
     step(0.5, lambda: win().navigate("settings"))
     step(3, lambda: save_png(win(), f"{out}/07-settings.png"))
     step(0.5, lambda: win().navigate("downloads"))

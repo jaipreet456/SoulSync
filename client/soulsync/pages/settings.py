@@ -79,10 +79,24 @@ class SettingsPage(Page):
         prefs.add(group)
 
         # Server-side settings #
+        self.roots_group = Adw.PreferencesGroup(
+            title="Library folders (on the server)",
+            description="Music in these folders — on any drive — is shown as one library, and every track is "
+                        "checked against all of them before anything is downloaded. Folders are only read, "
+                        "never changed. Changes take effect with “Apply server settings”.")
+        self.root_rows = []
+        self.pending_roots = None
+        self.root_details = {}
+        self.root_add_row = Adw.EntryRow(title="Add a folder (full path on the server)", show_apply_button=True)
+        self.root_add_row.connect("apply", lambda *_: self._add_root())
+        self.roots_group.add(self.root_add_row)
+        prefs.add(self.roots_group)
+
         self.server_group_storage = Adw.PreferencesGroup(
             title="Storage (on the server)",
             description="All SoulSync downloads go into this folder. It must be new or a folder SoulSync created; "
-                        "your existing collection is never written to.")
+                        "your existing collection is never written to. SoulSync remembers which drive it is on "
+                        "and never downloads while that drive is unavailable.")
         self.dest_row = Adw.EntryRow(title="Download folder")
         self.folder_tpl_row = Adw.EntryRow(title="Folder layout  ({artist}, {album}, {year})")
         self.file_tpl_row = Adw.EntryRow(title="File name  ({title}, {track}, {artist})")
@@ -203,8 +217,52 @@ class SettingsPage(Page):
         self.call(lambda api: api.settings(), done, quiet=True)
         self.call(lambda api: api.status(), self._fill_bridge, quiet=True)
 
+    def _fill_roots(self):
+        for row in self.root_rows:
+            self.roots_group.remove(row)
+        self.root_rows = []
+        roots = self.pending_roots if self.pending_roots is not None else (self.server.get("library_roots") or [])
+        for path in roots:
+            details = self.root_details.get(path) or {}
+            parts = [details.get("location") or ""]
+            if details.get("state"):
+                parts.append({"online": "available", "offline": "unavailable", "suspect": "check needed",
+                              "new": "not scanned yet"}.get(details["state"], details["state"]))
+            if details.get("files") is not None and details.get("state"):
+                parts.append(f"{details['files']} tracks")
+            if path not in (self.server.get("library_roots") or []):
+                parts = ["will be added"]
+            row = Adw.ActionRow(title=path, subtitle=" · ".join(part for part in parts if part))
+            row.set_title_selectable(True)
+            remove = Gtk.Button(icon_name="list-remove-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Stop using this folder (nothing on disk is changed)")
+            remove.add_css_class("flat")
+            remove.connect("clicked", lambda _b, p=path: self._remove_root(p))
+            row.add_suffix(remove)
+            self.roots_group.add(row)
+            self.root_rows.append(row)
+
+    def _add_root(self):
+        path = self.root_add_row.get_text().strip().rstrip("/") or "/"
+        roots = list(self.pending_roots if self.pending_roots is not None else self.server.get("library_roots") or [])
+        if not path.startswith("/"):
+            self.toast("Enter the folder's full path on the server, e.g. /mnt/disk/Music")
+            return
+        if path not in roots:
+            roots.append(path)
+        self.pending_roots = roots
+        self.root_add_row.set_text("")
+        self._fill_roots()
+
+    def _remove_root(self, path):
+        roots = list(self.pending_roots if self.pending_roots is not None else self.server.get("library_roots") or [])
+        self.pending_roots = [root for root in roots if root != path]
+        self._fill_roots()
+
     def _fill_server(self):
         settings = self.server
+        self.pending_roots = None
+        self._fill_roots()
         self.dest_row.set_text(settings.get("dest_root", ""))
         self.folder_tpl_row.set_text(settings.get("folder_template", ""))
         self.file_tpl_row.set_text(settings.get("file_template", ""))
@@ -217,6 +275,15 @@ class SettingsPage(Page):
                 row.set_value(float(settings[key]))
 
     def _fill_bridge(self, status):
+        library = status.get("library") or {}
+        self.root_details = {root["path"]: root for drive in library.get("drives") or []
+                             for root in drive.get("roots") or []}
+        if self.server:
+            self._fill_roots()
+        destination = status.get("destination") or {}
+        if destination:
+            state = "available" if destination.get("online") else f"unavailable — {destination.get('message')}"
+            self.dest_row.set_tooltip_text(f"Download drive: {destination.get('label') or 'unknown'} ({state})")
         verify = "verification available" if status.get("verify_available") else "ffmpeg missing: no verification"
         self.bridge_row.set_subtitle(f"v{status.get('version')} in Nicotine+ {status.get('nicotine_version')} · "
                                      f"{verify}")
@@ -230,6 +297,8 @@ class SettingsPage(Page):
             "folder_template": self.folder_tpl_row.get_text().strip(),
             "file_template": self.file_tpl_row.get_text().strip(),
         }
+        if self.pending_roots is not None:
+            changes["library_roots"] = self.pending_roots
         for key, row in self.server_rows.items():
             if isinstance(row, Adw.SwitchRow):
                 changes[key] = row.get_active()
@@ -244,7 +313,9 @@ class SettingsPage(Page):
         def done(payload):
             self.server = payload.get("settings") or self.server
             self._fill_server()
-            self.toast("Server settings applied")
+            self.toast("Server settings applied" + (" · rescanning the library" if "library_roots" in changes
+                                                     or "dest_root" in changes else ""))
+            self.call(lambda api: api.status(), self._fill_bridge, quiet=True)
 
         def failed(error):
             self.toast(f"Not applied: {error}")

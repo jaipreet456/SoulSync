@@ -9,18 +9,20 @@ from .base import Page
 
 APPLE_TOKEN_SECRET = "apple-developer-token"
 
-MATCH_LABELS = {"existing": "In library", "existing_test": "In SoulSync-Test", "missing": "Missing",
+MATCH_LABELS = {"existing": "In library", "possible": "Possible match", "missing": "Missing",
                 None: "Checking…", "unknown": "Not checked"}
-MATCH_CSS = {"existing": "st-ok", "existing_test": "st-ok", "missing": "st-wait", None: "st-muted",
+MATCH_CSS = {"existing": "st-ok", "possible": "st-wait", "missing": "st-wait", None: "st-muted",
              "unknown": "st-muted"}
 
 STATE_LABELS = {
-    "new": "Checking library", "existing": "Already have", "skipped": "Skipped", "missing": "Waiting to search",
+    "new": "Checking library", "existing": "Already have", "possible": "Possible match", "skipped": "Skipped",
+    "missing": "Waiting to search",
     "searching": "Searching", "ready": "Ready", "downloading": "Downloading", "done": "Downloaded",
     "failed": "Failed", "not_found": "Not found", "cancelled": "Cancelled",
 }
 STATE_CSS = {
     "existing": "st-ok", "done": "st-ok", "skipped": "st-muted", "cancelled": "st-muted", "new": "st-muted",
+    "possible": "st-wait",
     "missing": "st-wait", "ready": "st-wait", "searching": "st-active", "downloading": "st-active",
     "failed": "st-bad", "not_found": "st-bad",
 }
@@ -29,6 +31,23 @@ JOB_STATUS = {"running": "Running", "paused": "Paused", "completed": "Completed"
 
 def _artists(data):
     return ", ".join(data.get("artists") or []) or data.get("artist") or ""
+
+
+def _match_text(data):
+    label = MATCH_LABELS.get(data.get("match"), "")
+    location = data.get("match_location")
+    return f"{label} · {location}" if location and data.get("match") in ("existing", "possible") else label
+
+
+def _match_tooltip(data):
+    if not data.get("match_path"):
+        return None
+    lines = [data["match_path"]]
+    if data.get("match_reasons"):
+        lines.append("Why it is only a possible match: " + "; ".join(data["match_reasons"]))
+    if data.get("match_online") is False:
+        lines.append("This drive is currently unavailable.")
+    return "\n".join(lines)
 
 
 class PlaylistPage(Page):
@@ -100,9 +119,10 @@ class PlaylistPage(Page):
                             column_spacing=8, row_spacing=8, homogeneous=True, valign=Gtk.Align.CENTER)
         self.s_total = StatCard("Tracks")
         self.s_existing = StatCard("Already have", css="good")
+        self.s_possible = StatCard("Possible match", css="warn")
         self.s_missing = StatCard("Missing", css="warn")
         self.s_selected = StatCard("Will sync", css="accent")
-        for card in (self.s_total, self.s_existing, self.s_missing, self.s_selected):
+        for card in (self.s_total, self.s_existing, self.s_possible, self.s_missing, self.s_selected):
             stats.append(card)
         header.append(stats)
         self.pl_header = header
@@ -119,9 +139,9 @@ class PlaylistPage(Page):
             Column("Album", lambda d: d.get("album") or "", sort=lambda d: (d.get("album") or "").lower(), width=200),
             Column("Length", lambda d: fmt.duration((d.get("duration_ms") or 0) / 1000),
                    sort=lambda d: d.get("duration_ms"), width=70, xalign=1, monospace=True),
-            Column("In collection", lambda d: MATCH_LABELS.get(d.get("match"), ""), kind="badge", width=140,
+            Column("In collection", _match_text, kind="badge", width=170,
                    sort=lambda d: d.get("match") or "", css=lambda d: [MATCH_CSS.get(d.get("match"), "st-muted")],
-                   tooltip=lambda d: d.get("match_path") or ""),
+                   tooltip=_match_tooltip),
         ]
         self.tracks_table = DataTable(columns, multi=False)
         self.new_stack = Gtk.Stack()
@@ -202,18 +222,19 @@ class PlaylistPage(Page):
     def _check_library(self):
         playlist = self.playlist
         payload = [{"title": t["title"], "artists": t["artists"], "album": t.get("album"),
-                    "duration_ms": t.get("duration_ms")} for t in playlist["tracks"]]
+                    "duration_ms": t.get("duration_ms"), "isrc": t.get("isrc"),
+                    "track_number": t.get("track_number")} for t in playlist["tracks"]]
 
         def done(result):
             if self.playlist is not playlist:
                 return
             for item in result.get("results") or []:
                 track = playlist["tracks"][item["index"]]
-                if item["status"] == "existing":
-                    track["match"] = "existing_test" if item.get("source") == "soulsync" else "existing"
-                    track["match_path"] = item.get("path")
-                else:
-                    track["match"] = "missing"
+                track["match"] = item["status"] if item["status"] in ("existing", "possible") else "missing"
+                track["match_location"] = item.get("location")
+                track["match_path"] = item.get("path")
+                track["match_reasons"] = item.get("reasons") or []
+                track["match_online"] = item.get("online")
                 self.tracks_table.update_row(track["position"], track)
             if result.get("library_state") not in ("ready",):
                 self.toast("The server's library index is still being built; results may be incomplete")
@@ -241,17 +262,19 @@ class PlaylistPage(Page):
             elif mode == "none":
                 track["selected"] = False
             else:
-                track["selected"] = track.get("match") not in ("existing", "existing_test")
+                track["selected"] = track.get("match") not in ("existing", "possible")
             self.tracks_table.update_row(track["position"], track)
         self._update_counts()
 
     def _update_counts(self):
         tracks = self.playlist["tracks"] if self.playlist else []
-        existing = sum(1 for t in tracks if t.get("match") in ("existing", "existing_test"))
+        existing = sum(1 for t in tracks if t.get("match") == "existing")
+        possible = sum(1 for t in tracks if t.get("match") == "possible")
         missing = sum(1 for t in tracks if t.get("match") == "missing")
-        selected = sum(1 for t in tracks if t.get("selected") and t.get("match") not in ("existing", "existing_test"))
+        selected = sum(1 for t in tracks if t.get("selected") and t.get("match") != "existing")
         self.s_total.set_value(len(tracks))
         self.s_existing.set_value(existing)
+        self.s_possible.set_value(possible)
         self.s_missing.set_value(missing)
         self.s_selected.set_value(selected)
         self.start_button.set_sensitive(selected > 0)
@@ -315,7 +338,7 @@ class PlaylistPage(Page):
                             column_spacing=8, row_spacing=8, homogeneous=True)
         self.j_stats = {}
         for key, label, css in (("total", "Total", None), ("existing", "Already have", "good"),
-                                ("missing", "Missing", "warn"), ("completed", "Downloaded", "good"),
+                                ("possible", "Possible match", "warn"), ("missing", "Missing", "warn"), ("completed", "Downloaded", "good"),
                                 ("active", "In progress", "accent"), ("skipped", "Skipped", None),
                                 ("failed", "Failed", "bad")):
             card = StatCard(label, css=css)
@@ -336,6 +359,19 @@ class PlaylistPage(Page):
             self.job_buttons[action] = button
             actions.append(button)
         head.append(actions)
+
+        # Decision on a "possible match": the server never downloads those by itself
+        self.decision_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, visible=False)
+        self.decision_label = Gtk.Label(xalign=0, hexpand=True, wrap=True, width_chars=20)
+        self.decision_label.add_css_class("dim-label")
+        self.decision_bar.append(self.decision_label)
+        decision_buttons = Gtk.Box(spacing=6)
+        for action, label in (("have", "Mark as in library"), ("download", "Download anyway")):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _b, a=action: self._track_action(a))
+            decision_buttons.append(button)
+        self.decision_bar.append(decision_buttons)
+        head.append(self.decision_bar)
         detail.append(head)
 
         columns = [
@@ -352,7 +388,7 @@ class PlaylistPage(Page):
             Column("Details", lambda d: d.get("detail") or "", sort=lambda d: d.get("detail") or "", width=300,
                    tooltip=lambda d: (d.get("detail") or "") + (f"\n{d['match_path']}" if d.get("match_path") else "")),
         ]
-        self.job_tracks = DataTable(columns, multi=False)
+        self.job_tracks = DataTable(columns, multi=False, on_selection_changed=self._on_job_track_selected)
         self.detail_stack = Gtk.Stack()
         self.detail_stack.add_named(empty_state("media-playlist-repeat-symbolic", "Select a sync job",
                                                 "Jobs keep running on the server even when SoulSync is closed."),
@@ -429,8 +465,8 @@ class PlaylistPage(Page):
                 row.set_child(box)
                 self.jobs_list.insert(row, position)
             counts = job["counts"]
-            finished = counts["existing"] + counts["completed"] + counts["failed"] + counts["skipped"] + \
-                counts.get("cancelled", 0)
+            finished = counts["existing"] + counts.get("possible", 0) + counts["completed"] + counts["failed"] + \
+                counts["skipped"] + counts.get("cancelled", 0)
             row.title_label.set_text(job["name"])
             row.sub_label.set_text(f"{JOB_STATUS.get(job['status'], job['status'])} · "
                                    f"{counts['completed']} downloaded · {counts['failed']} failed")
@@ -483,7 +519,8 @@ class PlaylistPage(Page):
         self.job_status.add_css_class({"running": "st-active", "paused": "st-wait", "completed": "st-ok"}
                                       .get(status, "st-muted"))
         active = counts["searching"] + counts["downloading"] + counts["pending"]
-        values = {"total": counts["total"], "existing": counts["existing"], "missing": counts["missing"],
+        values = {"total": counts["total"], "existing": counts["existing"], "possible": counts.get("possible", 0),
+                  "missing": counts["missing"],
                   "completed": counts["completed"], "active": active, "skipped": counts["skipped"],
                   "failed": counts["failed"]}
         for key, value in values.items():
@@ -503,6 +540,33 @@ class PlaylistPage(Page):
         self.job_buttons["cancel"].set_visible(status in ("running", "paused"))
         self.job_buttons["delete"].set_visible(status in ("cancelled", "completed"))
         self.job_tracks.set_rows((track["id"], track) for track in job.get("tracks") or [])
+        self._on_job_track_selected()
+
+    def _on_job_track_selected(self):
+        selected = self.job_tracks.selected()
+        track = selected[0] if selected else None
+        if track is None or track["state"] != "possible":
+            self.decision_bar.set_visible(False)
+            return
+        match = (track.get("meta") or {}).get("match") or {}
+        found = " – ".join(part for part in (match.get("artist"), match.get("title")) if part)
+        self.decision_label.set_text(f"“{track['title']}” may already be in your library ({match.get('location')}): "
+                                     f"{found}. {'; '.join(match.get('reasons') or [])}.")
+        self.decision_label.set_tooltip_text(match.get("path"))
+        self.decision_bar.set_visible(True)
+
+    def _track_action(self, action):
+        selected = self.job_tracks.selected()
+        job_id = self.selected_job
+        if not selected or job_id is None:
+            return
+        track_id = selected[0]["id"]
+
+        def done(job):
+            self._render_job(job)
+            self._refresh_jobs()
+
+        self.call(lambda api: api.job_track_action(job_id, track_id, action), done)
 
     def _job_action(self, action):
         job_id = self.selected_job

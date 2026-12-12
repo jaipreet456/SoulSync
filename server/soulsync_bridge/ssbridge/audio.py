@@ -270,6 +270,19 @@ def match_candidate(track, result, settings):
     artists = track.get("artists") or ([track["artist"]] if track.get("artist") else [])
     artist_ok = textmatch.artist_matches(artists, " ".join(parts[-4:])) if artists else True
 
+    # Version markers (live, demo, radio edit, Taylor's Version, …) must agree.  A marker
+    # the file name lacks may still be given by its folder ("Live at Wembley/03 Song.flac").
+    _base, wanted_strong, wanted_soft = textmatch.parse_title(track.get("title", ""))
+    _base, have_strong, have_soft = textmatch.parse_title(stem)
+    unexpected = have_strong - wanted_strong
+    if unexpected:
+        return None, f"different version ({', '.join(sorted(unexpected))})"
+    folder_tokens = set(textmatch.tokens(" ".join(parts[-3:])))
+    lacking = [marker for marker in wanted_strong - have_strong
+               if not all(word in folder_tokens for word in marker.split())]
+    if lacking:
+        return None, f"not the wanted version ({', '.join(sorted(lacking))})"
+
     wanted_versions = textmatch.version_words(track.get("title", ""))
     extra_versions = textmatch.version_words(stem) - wanted_versions
     strong = extra_versions & STRONG_VERSION_WORDS
@@ -281,6 +294,10 @@ def match_candidate(track, result, settings):
     missing_versions = wanted_versions - set(textmatch.tokens(stem)) - set(textmatch.tokens(" ".join(parts[-3:])))
     if missing_versions & STRONG_VERSION_WORDS:
         return None, "missing version words"
+
+    if have_soft != wanted_soft and have_soft:
+        score -= 40
+        reasons.append(f"other master/edition: {textmatch.describe_markers(have_soft)}")
 
     tolerance = float(settings.get("duration_tolerance_s", 4.0))
     wanted_duration = (track.get("duration_ms") or 0) / 1000

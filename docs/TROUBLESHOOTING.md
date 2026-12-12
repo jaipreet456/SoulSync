@@ -67,3 +67,36 @@ What this does in Nicotine+ 3.3.10:
 
 - If searches suddenly come back empty after weeks of uptime, run the `/ip` check first. A Disconnect → Connect is quick and leaves the configuration untouched.
 - Opening the listening port on the router lets other users connect directly. That makes the client less dependent on the server's relay, but it is a router change and is up to the server's owner.
+
+## A library drive shows "unavailable" or downloads say "Waiting for drive"
+
+### Symptoms
+
+- The Library page shows a banner such as *HDD: Folder not found (drive not mounted?)*, and that drive's tracks are marked *(offline)*.
+- Downloads to that drive are *Waiting for drive*.
+
+### What SoulSync does
+
+Nothing is lost or written. Tracks on the drive stay in the library and still count as *Already in library*. Downloads wait, and any transfer already in Nicotine+ is paused. SoulSync checks again every 30 s. When the drive is back, it resumes the downloads and rescans the drive.
+
+SoulSync recognises a drive by its filesystem UUID, not by its folder name. When a drive isn't mounted, its mount point is just an empty folder on the system disk. SoulSync treats that as "drive unavailable" and never writes into it.
+
+### Diagnose (read-only, on the server)
+
+```sh
+findmnt <mount point>             # nothing printed = not mounted
+lsblk -f                          # is the disk detected? which UUID?
+grep <mount point> /etc/fstab     # how it is meant to be mounted
+```
+
+### Fix
+
+Mount the drive the way it is normally mounted, for example `sudo mount <mount point>` if it is in fstab. This is a system change; SoulSync never mounts anything. If the disk isn't detected at all, check its cable and power.
+
+### "Check needed" (suspect folder)
+
+If a scan suddenly finds no files, or less than half of the previous count, the folder is marked *check needed*, and no track is marked as removed. Common causes are a drive that was mounted only partly, wrong permissions, or a folder that was renamed. Fix the cause, then press *Rescan* (top right of the Library). If the files really were removed on purpose, press *Accept…* in the banner and confirm; only then are the tracks marked as removed.
+
+### A drive was replaced or reformatted
+
+A new filesystem has a new UUID, so SoulSync reports the folder as being "on a different drive than expected". Remove the folder in *Settings → Library folders* and add it again. If it is the download folder, set it again in Settings. SoulSync then records the new drive.
