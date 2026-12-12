@@ -1,5 +1,6 @@
-"""SQLite persistence for downloads, playlist jobs and the failure blocklist."""
+"""SQLite persistence for downloads, playlist jobs, the failure blocklist and the library index."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -78,9 +79,48 @@ CREATE TABLE IF NOT EXISTS blocklist (
     created REAL NOT NULL,
     PRIMARY KEY (user, vpath)
 );
+
+-- Library index (schema v2).  Tables are only ever added, never altered in
+-- place, so an older SoulSync version keeps working with this database.
+CREATE TABLE IF NOT EXISTS library_roots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,           -- real path of the configured folder
+    role TEXT NOT NULL,                  -- library | destination
+    volume_id TEXT,                      -- identity of the drive it must be on
+    volume TEXT DEFAULT '{}',            -- last seen drive details (kind, mount point, device)
+    state TEXT NOT NULL DEFAULT 'new',   -- new | online | offline | suspect | error
+    message TEXT,
+    files INTEGER DEFAULT 0,
+    bytes INTEGER DEFAULT 0,
+    last_scan REAL,
+    last_ok_scan REAL,
+    added REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS library_tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_id INTEGER NOT NULL,
+    path TEXT NOT NULL UNIQUE,           -- absolute path on the server
+    relpath TEXT NOT NULL,               -- relative to the root
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    ext TEXT,
+    title TEXT, artist TEXT, albumartist TEXT, album TEXT,
+    track_no INTEGER, disc_no INTEGER, year TEXT, duration REAL,
+    sample_rate INTEGER, bit_depth INTEGER, bitrate INTEGER, isrc TEXT,
+    folder_artist TEXT, folder_album TEXT,
+    managed INTEGER DEFAULT 0,           -- inside a SoulSync download folder
+    status TEXT NOT NULL DEFAULT 'present',  -- present | missing
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    missing_since REAL,
+    scan_id REAL
+);
+CREATE INDEX IF NOT EXISTS library_tracks_root ON library_tracks(root_id, status);
+CREATE INDEX IF NOT EXISTS library_tracks_status ON library_tracks(status);
 """
 
-JSON_FIELDS = {"attrs", "meta", "quality", "verify", "artists", "candidates"}
+JSON_FIELDS = {"attrs", "meta", "quality", "verify", "artists", "candidates", "volume"}
 
 
 def _decode(row):
@@ -115,6 +155,18 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """Group many writes into one atomic transaction."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
 
     def close(self):
         with self._lock:

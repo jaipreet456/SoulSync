@@ -86,19 +86,22 @@ class DashboardPage(Page):
         self.kv_free = kv_row("Free space", "—")
         self.kv_min = kv_row("Safety minimum", "—")
         self.kv_dest = kv_row("Download folder", "—")
+        self.kv_dest_drive = kv_row("Download drive", "—")
         self.space_note = Gtk.Label(xalign=0, wrap=True)
         self.space_note.add_css_class("caption")
-        for widget in (self.space_bar, self.kv_free, self.kv_min, self.kv_dest, self.space_note):
+        for widget in (self.space_bar, self.kv_free, self.kv_min, self.kv_dest, self.kv_dest_drive, self.space_note):
             self.storage_card.body.append(widget)
         flow.append(self.storage_card)
 
         self.library_card = InfoCard("Library", "folder-music-symbolic")
-        self.kv_lib_files = kv_row("Existing collection", "—")
-        self.kv_lib_size = kv_row("Collection size", "—")
-        self.kv_test_files = kv_row("SoulSync-Test", "—")
+        self.kv_lib_files = kv_row("All drives", "—")
+        self.kv_lib_size = kv_row("Size", "—")
+        self.kv_test_files = kv_row("Downloaded by SoulSync", "—")
         self.kv_lib_state = kv_row("Index", "—")
         for row_ in (self.kv_lib_files, self.kv_lib_size, self.kv_test_files, self.kv_lib_state):
             self.library_card.body.append(row_)
+        self.drive_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.library_card.body.append(self.drive_rows)
         open_lib = Gtk.Button(label="Browse library", halign=Gtk.Align.START)
         open_lib.add_css_class("flat")
         open_lib.connect("clicked", lambda *_: self.window.navigate("library"))
@@ -166,15 +169,33 @@ class DashboardPage(Page):
         self.kv_min.value.set_text(fmt.size(minimum))
         self.kv_dest.value.set_text(status.get("dest_root") or "—")
         self.kv_dest.value.set_tooltip_text(status.get("dest_root"))
+        destination = status.get("destination") or {}
+        if destination.get("online"):
+            self.kv_dest_drive.value.set_text(f"{destination.get('label') or 'Drive'} · available")
+        else:
+            self.kv_dest_drive.value.set_text(f"{destination.get('label') or 'Drive'} · unavailable")
+            self.space_note.set_text("Downloads are waiting: " + (destination.get("message") or "drive unavailable"))
         if status.get("dest_problems"):
             self.space_note.set_text("Destination problem: " + " ".join(status["dest_problems"]))
 
         library = status.get("library") or {}
-        lib = library.get("library") or {}
-        test = library.get("soulsync") or {}
-        self.kv_lib_files.value.set_text(f"{lib.get('files', 0)} tracks · {lib.get('artists', 0)} artists")
-        self.kv_lib_size.value.set_text(fmt.size(lib.get("bytes")))
-        self.kv_test_files.value.set_text(f"{test.get('files', 0)} tracks · {fmt.size(test.get('bytes'))}")
+        self.kv_lib_files.value.set_text(f"{library.get('files', 0)} tracks · {library.get('artists', 0)} artists · "
+                                         f"{library.get('albums', 0)} albums")
+        self.kv_lib_size.value.set_text(fmt.size(library.get("bytes")))
+        self.kv_test_files.value.set_text(f"{library.get('soulsync_files', 0)} tracks")
+        child = self.drive_rows.get_first_child()
+        while child is not None:
+            self.drive_rows.remove(child)
+            child = self.drive_rows.get_first_child()
+        for drive in library.get("drives") or []:
+            state_text = {"online": "available", "offline": "unavailable", "suspect": "check needed",
+                          "error": "scan error"}.get(drive.get("state"), drive.get("state") or "")
+            text = f"{drive['files']} tracks · {fmt.size(drive['bytes'])} · {state_text}"
+            if drive.get("free") is not None:
+                text += f" · {fmt.size(drive['free'])} free"
+            row_ = kv_row(drive.get("label") or "Drive", text)
+            row_.set_tooltip_text("\n".join(root["path"] for root in drive.get("roots") or []))
+            self.drive_rows.append(row_)
         state = library.get("state")
         self.kv_lib_state.value.set_text(
             f"Scanning… {library.get('scan_progress', 0)} files" if state == "scanning"
@@ -183,6 +204,7 @@ class DashboardPage(Page):
         counts = status.get("downloads") or {}
         self.stat_active.set_value(counts.get("downloading", 0) + counts.get("processing", 0))
         self.stat_queued.set_value(counts.get("queued", 0) + counts.get("waiting_space", 0) +
+                                   counts.get("waiting_drive", 0) +
                                    counts.get("retrying", 0) + counts.get("paused", 0))
         self.stat_done.set_value(counts.get("completed", 0))
         self.stat_failed.set_value(counts.get("failed", 0) + counts.get("rejected", 0))

@@ -2,7 +2,7 @@
 
 import time
 
-from gi.repository import Gtk, Pango
+from gi.repository import Adw, Gtk, Pango
 
 from .. import formatting as fmt
 from ..widgets import Column, DataTable, empty_state, quality_css
@@ -19,6 +19,26 @@ def _q(data):
 def _bitrate(data):
     quality = _q(data)
     return quality.get("bitrate") or quality.get("eff_kbps")
+
+
+def _library_text(data):
+    found = data.get("library") or {}
+    if found.get("status") == "existing":
+        return f"Have · {found.get('location')}"
+    if found.get("status") == "possible":
+        return f"Maybe · {found.get('location')}"
+    return ""
+
+
+def _library_tooltip(data):
+    found = data.get("library") or {}
+    if not found:
+        return None
+    text = ("Already in your library" if found["status"] == "existing" else "Possibly already in your library")
+    text += f" ({found.get('location')}):\n{found.get('path')}"
+    if found.get("reasons"):
+        text += "\n" + "; ".join(found["reasons"])
+    return text
 
 
 def _quality_tooltip(data):
@@ -117,6 +137,9 @@ class SearchPage(Page):
                    monospace=True),
             Column("Status", self._status_text, sort=self._status_text, width=80, kind="badge",
                    css=self._status_css),
+            Column("Library", _library_text, sort=_library_text, width=105, kind="badge", tooltip=_library_tooltip,
+                   css=lambda d: ["st-ok" if (d.get("library") or {}).get("status") == "existing" else "st-wait"]
+                   if d.get("library") else []),
         ]
         self.table = DataTable(columns, multi=True, on_activate=self._on_activate,
                                on_selection_changed=self._on_selection, filter_func=self._filter)
@@ -330,11 +353,35 @@ class SearchPage(Page):
         for _score, index in best.values():
             self.table.selection.select_item(index, False)
 
-    def _download(self, items=None):
+    def _download(self, items=None, confirmed=False):
         items = items or self.table.selected()
         items = [item for item in items if not item["locked"] and self._key(item) not in self.queued_keys]
         if not items:
             self.toast("Nothing to download (locked or already queued)")
+            return
+        have = [item for item in items if item.get("library")]
+        if have and not confirmed:
+            first = have[0]["library"]
+            dialog = Adw.AlertDialog(
+                heading="Already in your library?",
+                body=(f"{len(have)} of the selected file{'s' if len(items) != 1 else ''} "
+                      f"{'is' if len(have) == 1 else 'are'} (possibly) already in your library, "
+                      f"e.g. on the {first.get('location')}:\n{first.get('path')}\n\n"
+                      "Download anyway?"))
+            dialog.add_response("skip", "Skip those")
+            dialog.add_response("all", "Download anyway")
+            dialog.set_response_appearance("all", Adw.ResponseAppearance.DESTRUCTIVE)
+
+            def response(_dialog, choice):
+                if choice == "all":
+                    self._download(items, confirmed=True)
+                elif choice == "skip":
+                    rest = [item for item in items if not item.get("library")]
+                    if rest:
+                        self._download(rest, confirmed=True)
+
+            dialog.connect("response", response)
+            dialog.present(self.window)
             return
         payload = [{"user": item["user"], "path": item["path"], "size": item["size"], "attrs": item["attrs"],
                     "artist": item.get("artist"), "album": item.get("album"), "title": item.get("title"),

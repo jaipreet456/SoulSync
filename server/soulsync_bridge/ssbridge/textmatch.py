@@ -250,3 +250,139 @@ def search_query(artist, title, include_artist=True):
         result.append(word)
 
     return " ".join(result)
+
+
+# Recording identity: base title + version markers
+# -----------------------------------------------
+# A title such as "Sisyphus - Demo (2023 Remastered Version)" is split into
+# its base ("Sisyphus") and its version markers.  *Strong* markers identify a
+# different recording (live, demo, remix, radio edit, re-recording, Taylor's
+# Version, …).  *Soft* markers identify a different master or edition of
+# what may be the same recording (remaster + year, deluxe/anniversary
+# edition, mono/stereo).  Markers are only read from annotations — bracketed
+# parts and " - " suffixes — so a song called "Live Forever" has no marker.
+
+_BRACKET_RE = re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
+_DASH_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
+_YEAR_TOKEN_RE = re.compile(r"^(19|20)\d{2}$")
+
+_NOISE_LEADS = {"feat", "ft", "featuring", "with", "prod", "from"}
+_NOISE_WORDS = {"explicit", "clean", "bonus", "track", "official", "audio", "video", "lyric", "lyrics",
+                "visualizer", "original", "album", "single", "lp", "main", "version", "mix", "the", "a", "an"}
+_NOISE_PHRASES = {("album", "version"), ("single", "version"), ("original", "version"), ("lp", "version"),
+                  ("original", "mix"), ("album", "mix"), ("main", "version")}
+
+_STRONG_WORDS = {
+    "live": "live", "demo": "demo", "acoustic": "acoustic", "remix": "remix", "rmx": "remix",
+    "instrumental": "instrumental", "inst": "instrumental", "karaoke": "karaoke", "acapella": "acapella",
+    "cover": "cover", "edit": "edit", "extended": "extended", "reprise": "reprise", "rehearsal": "rehearsal",
+    "session": "session", "sessions": "session", "unplugged": "unplugged", "orchestral": "orchestral",
+    "piano": "piano", "lofi": "lofi", "mashup": "mashup", "bootleg": "bootleg", "nightcore": "nightcore",
+    "slowed": "slowed", "reverb": "reverb", "8d": "8d", "dub": "dub", "vip": "vip", "flip": "flip",
+    "mix": "mix", "rerecorded": "rerecorded", "rerecording": "rerecorded", "alternate": "alternate",
+    "alt": "alternate", "outtake": "outtake", "take": "take", "early": "early",
+}
+_SOFT_WORDS = {"remaster": "remaster", "remastered": "remaster", "remasterd": "remaster", "remasters": "remaster",
+               "deluxe": "edition", "anniversary": "edition", "expanded": "edition", "edition": "edition",
+               "mono": "mono", "stereo": "stereo"}
+
+
+def _segment_markers(segment):
+    """(strong, soft, is_annotation) for one bracketed / dash-separated segment."""
+    words = tokens(segment)
+    if not words:
+        return set(), set(), True
+    if words[0] in _NOISE_LEADS and not (words[0] == "from" and len(words) == 1):
+        return set(), set(), True
+
+    strong, soft = set(), set()
+    used = set()
+    pairs = list(zip(words, words[1:]))
+    for index, (first, second) in enumerate(pairs):
+        if (first, second) in _NOISE_PHRASES:
+            used.update((index, index + 1))
+        elif first == "taylors" and second == "version":
+            strong.add("taylors version")
+            used.update((index, index + 1))
+        elif first == "re" and second in ("recorded", "record", "recording"):
+            strong.add("rerecorded")
+            used.update((index, index + 1))
+        elif first == "radio" and second in ("edit", "version", "mix", "cut"):
+            strong.add("radio edit")
+            used.update((index, index + 1))
+        elif first == "a" and second in ("cappella", "capella"):
+            strong.add("acapella")
+            used.update((index, index + 1))
+        elif first == "sped" and second == "up":
+            strong.add("sped up")
+            used.update((index, index + 1))
+        elif first == "lo" and second == "fi":
+            strong.add("lofi")
+            used.update((index, index + 1))
+
+    years = [word for word in words if _YEAR_TOKEN_RE.match(word)]
+    for index, word in enumerate(words):
+        if index in used:
+            continue
+        if word in _SOFT_WORDS:
+            marker = _SOFT_WORDS[word]
+            if marker == "remaster" and years:
+                marker = f"remaster {years[0]}"
+            soft.add(marker)
+            used.add(index)
+        elif word in _STRONG_WORDS and word not in ("mix", "version"):
+            strong.add(_STRONG_WORDS[word])
+            used.add(index)
+
+    leftovers = [word for index, word in enumerate(words) if index not in used]
+    if "mix" in leftovers and not strong:
+        strong.add("mix")
+    if not strong and not soft and "version" in leftovers:
+        # "(Version 2)", "(2009 Version)", "(Early Version)": a different version of unknown kind
+        strong.add("version")
+
+    if strong or soft:
+        return strong, soft, True
+    # Pure noise ("Album Version", "Explicit", "(2019)") is an annotation without markers
+    noise_only = all(index in used or word in _NOISE_WORDS or _YEAR_TOKEN_RE.match(word) or word.isdigit()
+                     for index, word in enumerate(words))
+    return set(), set(), noise_only
+
+
+def parse_title(title):
+    """Split *title* into (base_title, strong_markers, soft_markers) — both frozensets."""
+    title = unicodedata.normalize("NFC", str(title or "")).strip()
+    strong, soft = set(), set()
+
+    def bracket(match):
+        seg_strong, seg_soft, annotation = _segment_markers(match.group(1))
+        if annotation:
+            strong.update(seg_strong)
+            soft.update(seg_soft)
+            return " "
+        return match.group(0)
+
+    remaining = _BRACKET_RE.sub(bracket, title)
+    pieces = _DASH_SPLIT_RE.split(remaining)
+    base_pieces = [pieces[0]]
+    for piece in pieces[1:]:
+        seg_strong, seg_soft, annotation = _segment_markers(piece)
+        if annotation and (seg_strong or seg_soft or tokens(piece)):
+            strong.update(seg_strong)
+            soft.update(seg_soft)
+        else:
+            base_pieces.append(piece)
+
+    base = " - ".join(piece.strip() for piece in base_pieces if piece.strip())
+    base = _FEAT_RE.sub("", base)
+    base = re.sub(r"\s+", " ", base).strip() or title
+    return base, frozenset(strong), frozenset(soft)
+
+
+def title_key(title):
+    """Normalised base title used as the matching key."""
+    return norm(parse_title(title)[0])
+
+
+def describe_markers(markers):
+    return ", ".join(sorted(markers)) if markers else "original"

@@ -11,6 +11,10 @@ Flow of one download
 3. When Nicotine+ finishes the file, a worker thread verifies it (ffprobe +
    spectral analysis) and moves it to ``<dest>/<Artist>/<Album>/<Title>.ext``
    (never overwriting), or to ``<dest>/.quarantine/<id>/`` when rejected.
+
+Destination drive: nothing is handed to Nicotine+, and nothing is moved, unless
+the destination is on the drive it was configured on (``volumes.py``).  If that
+drive disappears, transfers in Nicotine+ are paused and resume when it is back.
 """
 
 import os
@@ -21,7 +25,7 @@ import time
 
 from . import audio
 from . import verify
-from .library import SOURCE_SOULSYNC, _read_tags
+from .library import _read_tags
 from .paths import INCOMING_DIR, QUARANTINE_DIR, SafeRoot, free_bytes, sanitize_component, \
     validate_destination_root
 from .textmatch import clean_album, clean_title
@@ -29,6 +33,7 @@ from .util import guard, log, log_exception
 
 # Our statuses
 WAITING_SPACE = "waiting_space"
+WAITING_DRIVE = "waiting_drive"
 QUEUED = "queued"
 DOWNLOADING = "downloading"
 PAUSED = "paused"
@@ -39,7 +44,7 @@ REJECTED = "rejected"
 FAILED = "failed"
 CANCELLED = "cancelled"
 
-ACTIVE = {WAITING_SPACE, QUEUED, DOWNLOADING, PAUSED, RETRYING, PROCESSING}
+ACTIVE = {WAITING_SPACE, WAITING_DRIVE, QUEUED, DOWNLOADING, PAUSED, RETRYING, PROCESSING}
 IN_NICOTINE = {QUEUED, DOWNLOADING, PAUSED, RETRYING}
 TERMINAL = {COMPLETED, REJECTED, FAILED, CANCELLED}
 GB = 1024 ** 3
@@ -57,6 +62,9 @@ class DownloadManager:
         self.active = {}  # id -> record (in-memory mirror of active rows)
         self._last_persist = {}
         self._guard_paused = set()
+        self._drive_paused = set()
+        self._deferred = set()       # finished downloads waiting for the destination drive
+        self.drive = {"online": True, "message": None, "label": None}
         self.space = {"free": None, "reserved": 0, "min_free": None, "low": False}
         self._work = queue.Queue()
         self._worker = threading.Thread(target=self._worker_loop, name="SoulSyncPostProcess", daemon=True)
@@ -80,6 +88,16 @@ class DownloadManager:
 
     def dest_root(self):
         return SafeRoot(self._get_settings()["dest_root"])
+
+    def dest_status(self):
+        """{"online", "message", "label"} for the destination drive."""
+        if self.library is None or not hasattr(self.library, "destination_status"):
+            return {"online": True, "message": None, "label": None}
+        return self.library.destination_status()
+
+    def _drive_message(self, status):
+        label = status.get("label") or "destination"
+        return f"Waiting for the {label} drive: {status.get('message') or 'unavailable'}"
 
     def _min_free(self):
         return float(self._get_settings()["min_free_gb"]) * GB
@@ -122,9 +140,11 @@ class DownloadManager:
         if audio.is_video(vpath) or not audio.is_audio(vpath):
             raise ValueError("Only audio files can be downloaded")
 
-        problems = validate_destination_root(settings["dest_root"], settings["library_roots"])
-        if problems:
-            raise ValueError(" ".join(problems))
+        if self.dest_status()["online"]:
+            # (While the drive is away the record simply waits for it; see _try_start)
+            problems = validate_destination_root(settings["dest_root"], settings["library_roots"])
+            if problems:
+                raise ValueError(" ".join(problems))
 
         if quality is None:
             quality = audio.classify(vpath, size, attrs, settings)
@@ -145,6 +165,12 @@ class DownloadManager:
         return self.dest_root().internal_dir(INCOMING_DIR, str(record["id"]))
 
     def _try_start(self, record):
+        drive = self.dest_status()
+        if not drive["online"]:
+            if record["status"] != WAITING_DRIVE:
+                self._set(record, status=WAITING_DRIVE, error=self._drive_message(drive))
+            return False
+
         if not self.space_ok(record["size"] or 0):
             if record["status"] != WAITING_SPACE or not record.get("error"):
                 self._set(record, status=WAITING_SPACE,
@@ -162,7 +188,13 @@ class DownloadManager:
                                                    "(started outside SoulSync); not touching it.")
             return False
 
-        transfer = self.adapter.enqueue(record["user"], record["vpath"], staging, record["size"], record["attrs"])
+        if existing is not None and os.path.realpath(existing.folder_path or "") == os.path.realpath(staging) \
+                and self.adapter.is_paused(existing.status):
+            self.adapter.retry(existing)   # ours, paused earlier (e.g. while the drive was away)
+            transfer = existing
+        else:
+            transfer = self.adapter.enqueue(record["user"], record["vpath"], staging, record["size"],
+                                            record["attrs"])
         now = time.time()
         self._set(record, status=QUEUED, error=None, staging=staging, queued_since=now, started=None,
                   nstatus=transfer.status if transfer is not None else None)
@@ -181,6 +213,8 @@ class DownloadManager:
         reserved = self._reserved()
         low = free is not None and free < min_free
         self.space = {"free": free, "reserved": reserved, "min_free": min_free, "low": low}
+        drive = self.dest_status()
+        self.drive = drive
 
         now = time.time()
         queue_timeout = float(settings["queue_timeout_min"]) * 60
@@ -188,6 +222,12 @@ class DownloadManager:
 
         with self._lock:
             records = list(self.active.values())
+
+        if not drive["online"]:
+            self._hold_for_drive(records, drive)
+            return
+        if self._drive_paused or self._deferred:
+            self._release_drive_hold(now)
 
         for record in records:
             guard(self._sync_record, "download sync")(record, now, low, queue_timeout, stall_timeout)
@@ -204,8 +244,39 @@ class DownloadManager:
                     self.adapter.retry(transfer)
                     self._set(record, status=QUEUED, error=None, queued_since=now)
 
+    def _hold_for_drive(self, records, drive):
+        """Destination drive unavailable: pause transfers so nothing lands on the wrong disk."""
+        for record in records:
+            if record["status"] not in IN_NICOTINE or record["id"] in self._drive_paused:
+                continue
+            transfer = self.adapter.get_transfer(record["user"], record["vpath"])
+            if transfer is not None and not self.adapter.is_finished(transfer.status):
+                self.adapter.abort(transfer, cancel=False)
+                self._drive_paused.add(record["id"])
+                self._set(record, status=WAITING_DRIVE, speed=0, error=self._drive_message(drive))
+                log("Paused download %s: destination drive unavailable", record["id"], to_nicotine=True)
+
+    def _release_drive_hold(self, now):
+        for record_id in list(self._drive_paused):
+            self._drive_paused.discard(record_id)
+            record = self.active.get(record_id)
+            if record is None or record["status"] != WAITING_DRIVE:
+                continue
+            transfer = self.adapter.get_transfer(record["user"], record["vpath"])
+            if transfer is not None:
+                self.adapter.retry(transfer)
+                self._set(record, status=QUEUED, error=None, queued_since=now)
+        for record_id in list(self._deferred):
+            self._deferred.discard(record_id)
+            self._work.put((record_id, None))
+
     def _sync_record(self, record, now, low, queue_timeout, stall_timeout):
         status = record["status"]
+
+        if status == WAITING_DRIVE:
+            if record["id"] not in self._drive_paused:
+                self._try_start(record)
+            return
 
         if status == WAITING_SPACE:
             if not low:
@@ -348,6 +419,12 @@ class DownloadManager:
         if record is None:
             return
         settings = self._get_settings()
+        drive = self.dest_status()
+        if not drive["online"]:
+            # Finish later, when the drive is back (the file stays where Nicotine+ put it)
+            self._deferred.add(record_id)
+            self._set(record, error=self._drive_message(drive))
+            return
         root = self.dest_root()
         path = self._locate_file(record, real_path)
 
@@ -392,7 +469,7 @@ class DownloadManager:
         directory, filename = self._target_for(record, path, settings)
         final = root.move_file(path, directory, filename)
         root.remove_empty_dirs(os.path.dirname(path))
-        self.library.add_file(SOURCE_SOULSYNC, root.root, final)
+        self.library.add_file(final)
         notes = (verdict or {}).get("notes") or []
         self._set(record, status=COMPLETED, final_path=final, verify=verdict or {},
                   error=("; ".join(notes) if verdict and verdict.get("verdict") == "suspect" else None))
@@ -444,6 +521,7 @@ class DownloadManager:
         if record["status"] == PROCESSING:
             return False
         self._guard_paused.discard(record_id)
+        self._drive_paused.discard(record_id)
         self._set(record, status=CANCELLED, error="Cancelled", speed=0)
         return True
 

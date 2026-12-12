@@ -7,7 +7,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from . import connection as conn  # noqa: E402
-from .api import ApiError  # noqa: E402
+from .api import API_VERSION, ApiError  # noqa: E402
 from .widgets import run_async  # noqa: E402
 
 PAGES = [
@@ -189,11 +189,23 @@ class MainWindow(Adw.ApplicationWindow):
         connected = state == conn.CONNECTED
         self.banner.set_revealed(not connected and state != conn.CONNECTING or state == conn.ERROR)
         self.banner.set_title(message if not connected else "")
+        if connected:
+            self.call(lambda api: api.ping(), self._check_bridge_version, quiet=True)
         for page in self.pages.values():
             try:
                 page.on_connection_changed(connected)
             except Exception as error:  # pylint: disable=broad-except
                 print("connection change error:", error)
+        return False
+
+    def _check_bridge_version(self, info):
+        bridge = (info or {}).get("api")
+        if isinstance(bridge, int) and bridge != API_VERSION:
+            which = "older" if bridge < API_VERSION else "newer"
+            self.banner.set_title(f"The SoulSync Bridge on the server is {which} than this app (API {bridge}, "
+                                  f"app needs {API_VERSION}). Update both so they match; some pages won't work "
+                                  "until then.")
+            self.banner.set_revealed(True)
         return False
 
     @property

@@ -7,6 +7,9 @@ generated audio file. Useful for working on the desktop client.
 
     .venv/bin/python scripts/dev_bridge.py --dir /tmp/soulsync-dev --port 47811
 
+Simulates two drives: an "SSD" collection and an "HDD" music folder holding the
+download folder. Send SIGUSR1 to unplug / plug in the simulated HDD.
+
 Prints the API token; start the client with:
     SOULSYNC_TOKEN=<token> SOULSYNC_DIRECT_URL=http://127.0.0.1:47811 python -m soulsync
 """
@@ -15,6 +18,7 @@ import argparse
 import os
 import queue
 import random
+import signal
 import subprocess
 import sys
 import threading
@@ -25,6 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "server", "soulsync_bridge"))
 sys.path.insert(0, os.path.join(ROOT, "tests", "server"))
 
+from drives import FakeProbe  # noqa: E402  pylint: disable=wrong-import-position
 from fakes import FakeCore, search_response  # noqa: E402  pylint: disable=wrong-import-position
 from pynicotine.slskmessages import FileSearch  # noqa: E402
 from pynicotine.transfers import TransferStatus  # noqa: E402
@@ -189,18 +194,26 @@ def make_samples(directory):
     return {"good": good, "fake": fake}
 
 
-def make_library(library):
+def make_library(library, hdd_music):
+    """A simulated SSD collection (with an old SoulSync-Test inside) and an HDD music folder."""
     samples = os.path.join(os.path.dirname(library), "samples")
     good = make_samples(samples)["good"]
-    for artist, album, title in (("Radiohead", "In Rainbows", "Nude"), ("Radiohead", "OK Computer", "Airbag"),
-                                 ("Joji", "BALLADS 1", "SLOW DANCING IN THE DARK"), ("Adele", None, "Hello")):
-        folder = os.path.join(library, artist, album) if album else os.path.join(library, artist)
+    for root, artist, album, title in (
+            (library, "Radiohead", "In Rainbows", "Nude"), (hdd_music, "Radiohead", "OK Computer", "Airbag"),
+            (library, "Joji", "BALLADS 1", "SLOW DANCING IN THE DARK"), (library, "Adele", None, "Hello"),
+            (os.path.join(library, "SoulSync-Test"), "Ed Sheeran", "Divide", "Supermarket Flowers"),
+            (hdd_music, "Slowdive", "Souvlaki", "Alison")):
+        folder = os.path.join(root, artist, album) if album else os.path.join(root, artist)
         os.makedirs(folder, exist_ok=True)
         target = os.path.join(folder, f"{title}.flac")
         if not os.path.exists(target):
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", good, "-metadata", f"artist={artist}",
                             "-metadata", f"album={album or ''}", "-metadata", f"title={title}", "-c", "copy",
                             target], check=True)
+    marker = os.path.join(library, "SoulSync-Test", ".soulsync-root")
+    if not os.path.exists(marker):
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write("simulated\n")
 
 
 def main():
@@ -210,18 +223,21 @@ def main():
     args = parser.parse_args()
 
     base = os.path.abspath(args.dir)
-    library = os.path.join(base, "soulseek")
-    make_library(library)
+    library = os.path.join(base, "ssd", "soulseek")
+    hdd = os.path.join(base, "hdd")
+    hdd_music = os.path.join(hdd, "Music")
+    make_library(library, hdd_music)
     samples = make_samples(os.path.join(base, "samples"))
     incomplete = os.path.join(base, "incomplete")
     os.makedirs(incomplete, exist_ok=True)
 
     events = DevEvents()
     core = FakeCore(incomplete)
-    service = Service(core, events, data_dir=os.path.join(base, "data"))
-    service.settings._values["library_roots"] = [library]
+    probe = FakeProbe({hdd: ("uuid:hdd", "hdd")})
+    service = Service(core, events, data_dir=os.path.join(base, "data"), probe=probe)
     service.settings._values["api_port"] = args.port
-    service.settings.update({"dest_root": os.path.join(library, "SoulSync-Test"), "search_wait_s": 6.0,
+    service.settings.update({"library_roots": [library, hdd_music],
+                             "dest_root": os.path.join(hdd_music, "SoulSync-Test"), "search_wait_s": 6.0,
                              "search_interval_s": 3.0, "queue_timeout_min": 1.0, "stall_timeout_min": 1.0},
                             from_api=False)
     service.start()
@@ -229,6 +245,15 @@ def main():
     print(f"TOKEN={service.token}", flush=True)
     print(f"URL=http://127.0.0.1:{args.port}", flush=True)
 
+    def toggle_hdd(*_):
+        if os.path.realpath(hdd) in probe.mounts:
+            probe.unmount(hdd)
+            print("simulated HDD unplugged", flush=True)
+        else:
+            probe.mount(hdd)
+            print("simulated HDD plugged in", flush=True)
+
+    signal.signal(signal.SIGUSR1, toggle_hdd)
     stop = threading.Event()
     try:
         while not stop.is_set():

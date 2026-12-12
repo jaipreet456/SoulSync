@@ -110,6 +110,32 @@ def validate_destination_root(dest_root, library_roots):
     return problems
 
 
+_SYSTEM_DIRS = ("/proc", "/sys", "/dev", "/etc", "/boot")
+
+
+def validate_library_roots(roots, previous=()):
+    """Problems with a list of library folders (empty list means OK).
+
+    Library folders are only ever read.  New folders must exist; folders that
+    were already configured may be temporarily unavailable (drive offline).
+    """
+    problems, seen = [], set()
+    previous_real = {os.path.realpath(path) for path in previous or []}
+    for root in roots:
+        if not root or not os.path.isabs(root):
+            problems.append(f"Library folders must be absolute paths: {root!r}")
+            continue
+        real = os.path.realpath(root)
+        if real == "/" or any(is_within(real, system) for system in _SYSTEM_DIRS):
+            problems.append(f"Not a music folder: {root}")
+        elif real in seen:
+            problems.append(f"Folder listed twice: {root}")
+        elif real not in previous_real and not os.path.isdir(real):
+            problems.append(f"Folder not found: {root}")
+        seen.add(real)
+    return problems
+
+
 class SafeRoot:
     """All write operations, confined to one root directory."""
 
@@ -132,9 +158,13 @@ class SafeRoot:
     # Creation #
 
     def ensure_root(self):
-        """Create the root (with marker) if missing."""
+        """Create the root (with marker) if missing.
+
+        Only the root folder itself is created; its parent must already exist.
+        (A missing parent usually means a drive that is not mounted.)
+        """
         if not os.path.isdir(self.root):
-            os.makedirs(self.root, exist_ok=True)
+            os.mkdir(self.root)
 
         marker = os.path.join(self.root, MARKER_NAME)
         if not os.path.exists(marker):

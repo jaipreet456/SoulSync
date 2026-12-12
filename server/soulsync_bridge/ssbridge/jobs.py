@@ -2,11 +2,18 @@
 
 Track state machine
 -------------------
-new ──match──▶ existing (already in library or SoulSync-Test; skipped)
+new ──match──▶ existing (already on one of the library drives; skipped)
+   ├────────▶ possible (maybe the same recording: waits for the user's decision)
    └────────▶ missing ──search──▶ searching ──rank──▶ ready ──▶ downloading ──▶ done
                  ▲                      │                ▲            │
                  └── next query ◀───────┘ (no results)   └─ next candidate (failed / rejected)
-Terminal: existing, skipped, done, failed, not_found, cancelled
+Terminal: existing, possible, skipped, done, failed, not_found, cancelled
+A "possible" track is downloaded only if the user chooses "Download anyway".
+
+The library check covers every drive, whatever the download destination is.
+A track that is already being searched for or downloaded (by another playlist
+or a manual download) is not started twice; it is checked against the library
+again once the other copy has arrived.
 """
 
 import time
@@ -16,7 +23,15 @@ from . import downloads as dl
 from . import textmatch
 from .util import guard, log
 
-TERMINAL = {"existing", "skipped", "done", "failed", "not_found", "cancelled"}
+TERMINAL = {"existing", "possible", "skipped", "done", "failed", "not_found", "cancelled"}
+IN_FLIGHT = {"searching", "ready", "downloading"}
+
+
+def track_identity(title, artists):
+    """Key for "the same recording" used to avoid downloading it twice at once."""
+    base, strong, soft = textmatch.parse_title(title or "")
+    primary = (artists or [""])[0] if artists else ""
+    return textmatch.norm(base), strong, soft, textmatch.norm(primary)
 MAX_PER_USER = 2
 
 
@@ -109,6 +124,28 @@ class PlaylistEngine:
             raise ValueError(f"Action '{action}' not possible for a {job['status']} job")
         return True
 
+    def track_action(self, job_id, track_id, action):
+        """The user's decision on one track: "download" (anyway) or "have" (mark as in library)."""
+        job = self.db.get_job(job_id)
+        track = self.db.get_track(track_id)
+        if job is None or track is None or track["job_id"] != job_id:
+            raise KeyError("No such track")
+        meta = dict(track.get("meta") or {})
+        if action == "download" and track["state"] in ("possible", "existing", "skipped", "not_found", "failed"):
+            meta["force"] = True
+            self.db.update("job_tracks", track_id, {
+                "state": "missing", "meta": meta, "detail": "Download requested", "query_index": 0,
+                "candidates": [], "cand_index": 0, "attempts": 0, "download_id": None})
+            if job["status"] in ("completed", "paused"):
+                self.db.update("jobs", job_id, {"status": "running"})
+        elif action == "have" and track["state"] in ("new", "possible", "missing", "not_found", "failed"):
+            meta["force"] = False
+            self.db.update("job_tracks", track_id, {"state": "existing", "meta": meta,
+                                                    "detail": "Marked as in library"})
+        else:
+            raise ValueError(f"Action '{action}' not possible for a {track['state']} track")
+        return True
+
     # Engine (main thread) #
 
     def tick(self):
@@ -148,7 +185,9 @@ class PlaylistEngine:
 
             now = time.time()
             if searching == 0 and now - self._last_auto_search >= settings["search_interval_s"]:
-                pending = next((t for t in self.db.job_tracks(job["id"]) if t["state"] == "missing"), None)
+                busy = self._in_flight()
+                pending = next((t for t in self.db.job_tracks(job["id"]) if t["state"] == "missing"
+                                and track_identity(t["title"], t["artists"]) not in busy), None)
                 if pending is not None and guard(self._start_search, "start search")(pending):
                     searching += 1
                     self._last_auto_search = now
@@ -158,20 +197,58 @@ class PlaylistEngine:
                 log("Playlist job %s completed", job["id"], to_nicotine=True)
 
     def _wanted(self, track):
+        meta = track.get("meta") or {}
         return {"title": track["title"], "artists": track["artists"] or [], "album": track.get("album"),
-                "duration_ms": track.get("duration_ms")}
+                "duration_ms": track.get("duration_ms"), "isrc": meta.get("isrc"),
+                "track_number": meta.get("track_number")}
+
+    def _in_flight(self):
+        """Identities of recordings currently being searched for or downloaded."""
+        busy = set()
+        for job in self.db.jobs():
+            if job["status"] not in ("running", "paused"):
+                continue
+            for track in self.db.job_tracks(job["id"]):
+                if track["state"] in IN_FLIGHT:
+                    busy.add(track_identity(track["title"], track["artists"]))
+        for record in list(getattr(self.downloads, "active", {}).values()):
+            meta = record.get("meta") or {}
+            if record.get("origin") == "manual" and meta.get("title"):
+                busy.add(track_identity(meta["title"], [meta["artist"]] if meta.get("artist") else []))
+        return busy
 
     def _match(self, track, settings):
-        entry, confidence = self.library.match(self._wanted(track), settings["duration_tolerance_s"])
+        """Check the library (all drives). Returns the new state."""
+        result = self.library.match(self._wanted(track), settings["duration_tolerance_s"])
+        entry = result["entry"]
+        meta = dict(track.get("meta") or {})
         if entry is not None:
-            where = "SoulSync-Test" if entry["source"] == "soulsync" else "library"
-            self.db.update("job_tracks", track["id"], {
-                "state": "existing", "match_path": entry["path"],
-                "detail": f"Already in {where} ({confidence:.0%} match)"})
+            meta["match"] = {"status": result["status"], "location": entry["location"], "path": entry["path"],
+                             "title": entry["title"], "artist": entry["artist"], "album": entry["album"],
+                             "confidence": result["confidence"], "reasons": result["reasons"],
+                             "online": entry["online"]}
         else:
-            self.db.update("job_tracks", track["id"], {"state": "missing", "detail": "Not in library"})
+            meta.pop("match", None)
+
+        if result["status"] == "existing":
+            self.db.update("job_tracks", track["id"], {
+                "state": "existing", "match_path": entry["path"], "meta": meta,
+                "detail": f"Already in library · {entry['location']}"})
+        elif result["status"] == "possible":
+            self.db.update("job_tracks", track["id"], {
+                "state": "possible", "match_path": entry["path"], "meta": meta,
+                "detail": f"Possible match · {entry['location']}: {'; '.join(result['reasons'])}"})
+        else:
+            self.db.update("job_tracks", track["id"], {"state": "missing", "meta": meta, "match_path": None,
+                                                       "detail": track.get("detail") if track["state"] == "missing"
+                                                       else "Not in library"})
+        return result["status"]
 
     def _start_search(self, track):
+        if not (track.get("meta") or {}).get("force"):
+            # Another playlist or download may have brought it in meanwhile
+            if self._match(track, self._get_settings()) != "missing":
+                return False
         queries = track_queries(self._wanted(track))
         index = track.get("query_index") or 0
         if index >= len(queries):
@@ -321,12 +398,14 @@ class PlaylistEngine:
 
     @staticmethod
     def summarize(tracks):
-        counts = {"total": len(tracks), "existing": 0, "skipped": 0, "missing": 0, "searching": 0,
+        counts = {"total": len(tracks), "existing": 0, "possible": 0, "skipped": 0, "missing": 0, "searching": 0,
                   "downloading": 0, "completed": 0, "failed": 0, "pending": 0, "cancelled": 0}
         for track in tracks:
             state = track["state"]
             if state == "existing":
                 counts["existing"] += 1
+            elif state == "possible":
+                counts["possible"] += 1
             elif state == "skipped":
                 counts["skipped"] += 1
             elif state == "done":
@@ -341,7 +420,7 @@ class PlaylistEngine:
                 counts["downloading"] += 1
             else:
                 counts["pending"] += 1
-        counts["missing"] = counts["total"] - counts["existing"] - counts["skipped"]
+        counts["missing"] = counts["total"] - counts["existing"] - counts["possible"] - counts["skipped"]
         return counts
 
     def public_job(self, job, include_tracks=False):

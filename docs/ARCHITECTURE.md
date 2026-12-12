@@ -30,7 +30,7 @@ SoulSync has two parts: a **Nicotine+ plugin** ("SoulSync Bridge") on the machin
 │  • polls the API (1 s)       │                 │      • DownloadManager + space guard        │
 │  • token in gnome-keyring    │                 │      • PlaylistEngine (jobs, fallbacks)     │
 └──────────────────────────────┘                 │      • Verifier (ffprobe/ffmpeg, niced)     │
-                                                 │      • LibraryIndex (read-only scan)        │
+                                                 │      • LibraryIndex (all drives, read-only) │
                                                  │      • SQLite + settings in                 │
                                                  │        ~/.local/share/soulsync/             │
                                                  └────────────────────────────────────────────┘
@@ -48,10 +48,12 @@ SoulSync has two parts: a **Nicotine+ plugin** ("SoulSync Bridge") on the machin
 | `ssbridge/jobs.py` | Playlist automation: match the library, search, rank, try candidates one by one, and fall back to the next on failure. |
 | `ssbridge/audio.py` | Format classification, quality tiers and candidate matching. |
 | `ssbridge/verify.py` | Post-download analysis (see §5). |
-| `ssbridge/library.py` | Read-only index of the existing collection and SoulSync-Test, with mtime-based cache reuse. |
-| `ssbridge/paths.py` | `SafeRoot`: every write is realpath-checked to be inside the destination root. |
+| `ssbridge/library.py` | `LibraryIndex`: one read-only index of every library folder on every drive (see §4a), and library matching. |
+| `ssbridge/volumes.py` | `VolumeProbe`: which filesystem (UUID, mount point, SSD/HDD) a path is on, from `/proc/self/mountinfo` and `/dev/disk/by-uuid` (no root needed). |
+| `ssbridge/textmatch.py` | Title/artist normalisation and the recording-identity parser (base title + version markers). |
+| `ssbridge/paths.py` | `SafeRoot`: every write is realpath-checked to be inside the destination root. Validation of library folders. |
 | `ssbridge/settings.py` | Bridge settings (own file, validated). |
-| `ssbridge/db.py` | SQLite (WAL) tables: downloads, jobs, job_tracks, blocklist. |
+| `ssbridge/db.py` | SQLite (WAL) tables: downloads, jobs, job_tracks, blocklist, library_roots, library_tracks. |
 
 **Crash safety:** in Nicotine+ 3.3, an exception inside a scheduled or event callback makes Nicotine+ **quit**. Every callback the plugin registers is therefore wrapped in `guard()`, which logs the error to `bridge.log` and swallows it.
 
@@ -67,12 +69,38 @@ SoulSync has two parts: a **Nicotine+ plugin** ("SoulSync Bridge") on the machin
 
 1. **All writes are confined to the destination root**, which defaults to `<Nicotine+ download folder>/SoulSync-Test`. Every path is resolved with `realpath` and checked before any mkdir, move or delete, so symlinks and `..` can't escape it.
 2. The destination root must be a new or empty folder, or one SoulSync created (it contains `.soulsync-root`). It can never *be* or *contain* the library root. Changing it in Settings runs the same validation.
-3. Library scanning is **read-only**: `scandir` plus tag reads.
+3. Library scanning is **read-only**: `scandir` plus tag reads. It never crosses into another filesystem, never follows symlinks and visits each directory once.
 4. Files are never overwritten. Moves use `link()` and then `unlink()`, which fails on an existing name, and a collision gets ` (2)`, ` (3)` and so on.
 5. Downloads never go into existing artist or album folders, only into `SoulSync-Test/Artist/Album/`.
 6. **Free-space guard:** a download starts only if free space minus space reserved for active downloads, minus the file size, stays ≥ the minimum (default 5 GB). Both the destination filesystem and Nicotine+'s incomplete folder are checked. If space drops, active SoulSync downloads are paused, and they resume when space is back. Nothing is ever deleted to make room.
-7. The plugin never writes Nicotine+'s configuration. It only *reads* the download and shared folders from it on first start. Its own settings, database, token and log live in `~/.local/share/soulsync/` of the Nicotine+ account.
-8. Downloads that already exist in Nicotine+ outside SoulSync are never adopted or altered.
+7. **Drive identity:** the destination is tied to the filesystem it was configured on (`dest_volume`, a UUID). If that drive is missing — including the case where an unmounted drive leaves an empty mount-point directory on the system disk — nothing is created or written, and downloads wait (`waiting_drive`). The destination root is only created with `mkdir` (never `makedirs`), so a missing parent is never recreated on the wrong disk.
+8. The plugin never writes Nicotine+'s configuration. It only *reads* the download and shared folders from it on first start. Its own settings, database, token and log live in `~/.local/share/soulsync/` of the Nicotine+ account.
+9. Downloads that already exist in Nicotine+ outside SoulSync are never adopted or altered.
+
+## 4a. Unified library
+
+**Folders and drives.** `library_roots` (settings) lists any number of folders; the destination is indexed too. Each folder gets a `library_roots` row with the volume identity it was first seen on (`uuid:<filesystem UUID>`), a state (`online`, `offline`, `suspect`, `error`) and counts. Drive labels are `SSD`/`HDD` from `/sys/dev/block/…/queue/rotational` (overridable with `volume_labels`). Folders may be nested (e.g. the destination inside a music folder): every file belongs to the deepest folder only, so nothing is indexed twice. A `.soulsync-root` marker makes the folder the base for SoulSync's `Artist/Album` layout.
+
+**Scanning.** `os.scandir` within one filesystem; unchanged files (same size and mtime) reuse their row without reading tags. A first scan of ~1,400 files takes a few seconds, rescans well under that. Scans run in a background thread, at start, after settings changes, every `rescan_interval_h` hours (default 6), when a drive comes back, and on *Rescan*. Records live in SQLite (`library_tracks`, absolute path unique), so the library is available instantly after a restart.
+
+**Unavailable drives.** Every 30 s each folder's drive identity is checked. A folder on a drive that is missing or different is `offline`: it isn't scanned, its records stay (shown as unavailable, still used for duplicate checks), and nothing is marked removed. A scan that finds no files, or under half of the previous count (≥10), marks the folder `suspect` and leaves every record alone until the user accepts a rescan. Files gone in a normal scan become `missing` and are forgotten after 30 days; a file found under a new path with the same size and identity keeps its record.
+
+**Matching** (`LibraryIndex.match`, used by playlist jobs, the playlist pre-check, manual search annotations and `POST /api/library/match`). Each title is parsed into a base title and version markers taken only from bracketed or " - " annotations:
+- *strong* markers name a different recording: live, demo, acoustic, remix/mix, radio edit, extended, instrumental, a cappella, re-recorded, Taylor's Version, sped up, slowed, …;
+- *soft* markers name another master or release: remaster (with year), edition (deluxe, anniversary…), mono, stereo.
+
+Result is `existing`, `possible` or `missing`:
+
+| Situation | Result |
+|---|---|
+| Same artist + base title, same markers, duration within tolerance (or unknown); or same ISRC with same markers | existing |
+| Strong markers differ | missing — except same ISRC → possible (metadata disagrees, user decides) |
+| Soft markers differ, different ISRC, or duration out of tolerance | possible |
+| Artist differs but exact title and duration within 1.5 s | possible |
+
+Formats are ignored (a FLAC and an MP3 of one recording are the same track). Records on unavailable drives still count. *Possible* tracks are never downloaded automatically: the user chooses *Mark as in library* (`have`) or *Download anyway* (`download`, which skips the library check for that track). A recording that is already being searched for or downloaded by another job or a manual download is not started twice.
+
+**Download candidates** use the same markers: a file whose name carries a strong marker the wanted track lacks (or lacks one it has, unless the folder names supply it) is rejected; a differing remaster/edition is ranked lower.
 
 ## 5. Audio quality engine
 
@@ -97,7 +125,7 @@ On the reference server, genuine 24/44.1, 24/48 and 24/96 FLAC and DSF files all
 
 ## 6. Failure handling (playlist mode)
 
-Track states: `pending → have (already in the library) | searching → downloading → done | next candidate | not found | failed | skipped`.
+Track states: `pending → existing (already in the library) | possible (user decides) | missing → searching → downloading → done | next candidate | not found | failed | skipped`. Downloads add `waiting_space` and `waiting_drive`.
 - A candidate fails on any of these: a Nicotine+ error status; staying queued longer than the timeout (default 10 min); stalling (default 3 min); the user going offline; failed verification; a duration mismatch.
 - A failed `(user, file)` is blocklisted permanently and never retried. A user with three or more failures is deprioritised. At most 2 candidates per user.
 - Up to `max_candidates` (default 5) are tried per track. Automated searches run one at a time, spaced 6 s apart, to respect Soulseek's rate limits.
@@ -109,11 +137,12 @@ Track states: `pending → have (already in the library) | searching → downloa
 - Apple Music public pages may embed only the first ~100 tracks of very long playlists. The app warns about this, and an official MusicKit developer token (Settings → Apple Music) fetches the whole list. Personal `pl.u-` playlists can only be read from the page.
 - Soulseek availability changes from minute to minute. "Not found" often succeeds on a retry later.
 - The bridge reports Soulseek as online from Nicotine+'s own login state. It can't detect a stale server-side registration, where searches return nothing although Nicotine+ shows Online. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+- Duplicate detection relies on tags (or `Artist/Album/Track` folder names when tags are missing). Untagged files with unusual names may not be recognised; such tracks show as missing or *Possible match* rather than being silently skipped.
 - Tag data from peers is unreliable. Playlist downloads are named from Apple's metadata; manual downloads from the file's tags, falling back to the remote folder names.
 
 ## 8. Development and tests
 
-- `tests/server` covers the plugin against a fake Nicotine+ core built from the real `pynicotine` 3.3.10 classes: path safety, the space guard, no-overwrite, search → download → organise, playlist jobs with transcode rejection and fallback, and timeouts.
+- `tests/server` covers the plugin against a fake Nicotine+ core built from the real `pynicotine` 3.3.10 classes: path safety, the space guard, no-overwrite, search → download → organise, playlist jobs with transcode rejection and fallback, and timeouts. `test_library.py`, `test_matching.py` and `test_unified_service.py` cover the multi-drive index with simulated drives (`drives.FakeProbe`): unplugging and replugging, suspect folders, nested folders, moved files, version-aware matching and the waiting-for-drive path.
 - `tests/client` covers Apple Music parsing, formatting and the SSH stdio relay, plus an API contract test that runs the real client against the real bridge.
-- `scripts/dev_bridge.py` runs the bridge with a simulated Soulseek network (fake peers, slow queues, stalls, a transcoder) for UI work without touching a real Soulseek account. `scripts/snapshot_ui.py` renders every page to PNG.
+- `scripts/dev_bridge.py` runs the bridge with a simulated Soulseek network and two simulated drives (fake peers, slow queues, stalls, a transcoder) for UI work without touching a real Soulseek account. `scripts/snapshot_ui.py` renders every page to PNG.
 - Workflow, branching, releases and the secret check are described in [DEVELOPMENT.md](DEVELOPMENT.md).

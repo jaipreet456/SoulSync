@@ -5,6 +5,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# The bridge API this app was written for (server: ssbridge.api.API_VERSION)
+API_VERSION = 2
+
 
 class ApiError(Exception):
 
@@ -102,14 +105,20 @@ class BridgeApi:
     def library_stats(self):
         return self.get("/api/library/stats")
 
-    def library_artists(self, source):
-        return self.get("/api/library/artists", source=source)
+    def library_artists(self, location=None):
+        return self.get("/api/library/artists", location=location)
 
-    def library_tracks(self, source, artist=None, query=None, limit=5000):
-        return self.get("/api/library/tracks", source=source, artist=artist, q=query, limit=limit)
+    def library_albums(self, artist=None, location=None):
+        return self.get("/api/library/albums", artist=artist, location=location)
 
-    def library_rescan(self):
-        return self.post("/api/library/rescan")
+    def library_tracks(self, artist=None, album=None, query=None, location=None, limit=5000):
+        return self.get("/api/library/tracks", artist=artist, album=album, q=query, location=location, limit=limit)
+
+    def library_track(self, track_id):
+        return self.get(f"/api/library/track/{int(track_id)}")
+
+    def library_rescan(self, root=None, accept=False):
+        return self.post("/api/library/rescan", {"root": root, "accept": bool(accept)})
 
     def library_match(self, tracks):
         return self.post("/api/library/match", {"tracks": tracks})
@@ -126,6 +135,9 @@ class BridgeApi:
 
     def job_action(self, job_id, action):
         return self.post(f"/api/jobs/{job_id}/action", {"action": action})
+
+    def job_track_action(self, job_id, track_id, action):
+        return self.post(f"/api/jobs/{job_id}/tracks/{track_id}/action", {"action": action})
 
     def logs(self, lines=200):
         return self.get("/api/logs", lines=lines)

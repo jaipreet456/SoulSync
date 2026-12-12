@@ -28,7 +28,7 @@ Placeholders used below:
 | The bridge's own data: settings, token (0600), SQLite DB, library cache, log | `~<nicotine-user>/.local/share/soulsync/` | The plugin |
 | SoulSync's download folder with a `.soulsync-root` marker | `<download-folder>/SoulSync-Test/` | The plugin |
 
-On first start the plugin reads (never writes) Nicotine+'s configuration. Your **download folder and shared folders** become the "existing collection", which SoulSync only reads, and `<download-folder>/SoulSync-Test` becomes its destination. Both are saved in the bridge's own `settings.json`. The destination can be changed later in the app's Settings; the collection folders can only be changed on the server, in that file. Nothing outside the destination folder is ever written to.
+On first start the plugin reads (never writes) Nicotine+'s configuration. Your **download folder and shared folders** become the "existing collection", which SoulSync only reads, and `<download-folder>/SoulSync-Test` becomes its destination. Both are saved in the bridge's own `settings.json`. Both can be changed later in the app's *Settings* (library folders: *Settings → Library folders*); library folders on other drives can be added there, and SoulSync shows all of them as one library. SoulSync records which drive (filesystem UUID) each folder is on and never scans or writes to a folder whose drive is unavailable. Nothing outside the destination folder is ever written to, and SoulSync never creates folders outside it: a music folder on a new drive must be created by you (owned by the Nicotine+ account).
 
 ## The two dedicated SSH keys
 

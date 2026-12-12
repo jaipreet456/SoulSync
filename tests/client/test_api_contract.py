@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "ser
 pytest.importorskip("pynicotine")
 
 from fakes import FakeCore, FakeEvents, search_response  # noqa: E402
-from soulsync.api import ApiError, BridgeApi  # noqa: E402
+from soulsync.api import API_VERSION, ApiError, BridgeApi  # noqa: E402
 from ssbridge.service import Service  # noqa: E402
 
 
@@ -45,14 +45,21 @@ def test_client_methods_match_server_routes(bridge):
     assert api.downloads()["downloads"]
     assert api.download_action("cancel", [created["created"][0]["id"]])["results"]
     assert "downloads" in api.nicotine_downloads()
-    assert "library" in api.library_stats()
-    assert "artists" in api.library_artists("library")
-    assert "tracks" in api.library_tracks("library")
-    assert "results" in api.library_match([{"title": "x", "artists": ["y"]}])
+    assert "drives" in api.library_stats()
+    assert "artists" in api.library_artists()
+    assert "albums" in api.library_albums()
+    assert "tracks" in api.library_tracks(artist="x", album="y", query="z", location="SSD")
+    with pytest.raises(ApiError) as missing:
+        api.library_track(999)
+    assert missing.value.status == 404
+    assert "started" in api.library_rescan()
+    assert api.library_match([{"title": "x", "artists": ["y"]}])["results"][0]["status"] == "missing"
     job = api.create_job("Job", "https://x", [{"title": "Song", "artists": ["A"]}])
     assert api.job(job["id"])["tracks"][0]["title"] == "Song"
     assert api.jobs()["jobs"]
-    assert api.job_action(job["id"], "pause")["status"] == "paused"
+    track_id = api.job(job["id"])["tracks"][0]["id"]
+    assert api.job_track_action(job["id"], track_id, "have")["tracks"][0]["state"] == "existing"
+    assert api.job_action(job["id"], "pause")["status"] in ("paused", "completed")
     assert "lines" in api.logs()
     api.stop_search(search["id"])
 
@@ -63,3 +70,8 @@ def test_bad_token_is_rejected(bridge):
     with pytest.raises(ApiError) as error:
         api.status()
     assert error.value.status == 401
+
+
+def test_client_and_bridge_agree_on_api_version(bridge):
+    _service, _events, api = bridge
+    assert api.ping()["api"] == API_VERSION

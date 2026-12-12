@@ -8,7 +8,7 @@ import json
 import os
 import threading
 
-from .paths import validate_destination_root
+from .paths import validate_destination_root, validate_library_roots
 
 DEFAULTS = {
     # Storage
@@ -16,6 +16,12 @@ DEFAULTS = {
     # library_roots = its download folder + shared folders, dest_root = <download folder>/SoulSync-Test
     "dest_root": "",
     "library_roots": [],
+    # Identity of the drive the destination is on (recorded when the destination is set;
+    # downloads wait while that drive is unavailable)
+    "dest_volume": "",
+    # Display names for drives, by drive identity ("" = automatic: SSD / HDD)
+    "volume_labels": {},
+    "rescan_interval_h": 6.0,
     "min_free_gb": 5.0,
     "folder_template": "{artist}/{album}",
     "file_template": "{title}",
@@ -39,7 +45,8 @@ DEFAULTS = {
 }
 
 _TYPES = {
-    "dest_root": str, "library_roots": list, "min_free_gb": float, "folder_template": str,
+    "dest_root": str, "library_roots": list, "dest_volume": str, "volume_labels": dict,
+    "rescan_interval_h": float, "min_free_gb": float, "folder_template": str,
     "file_template": str, "prefer_dsd": bool, "allow_lossy": bool, "min_mp3_kbps": int,
     "min_aac_kbps": int, "verify_downloads": bool, "reject_suspect_lossless": bool,
     "max_candidates": int, "queue_timeout_min": float, "stall_timeout_min": float,
@@ -49,6 +56,7 @@ _TYPES = {
 
 _LIMITS = {
     "min_free_gb": (5.0, 1000.0),          # 5 GB is the agreed hard minimum
+    "rescan_interval_h": (0.0, 168.0),     # 0 = only on start, on demand and when a drive returns
     "min_mp3_kbps": (128, 320),
     "min_aac_kbps": (128, 512),
     "max_candidates": (1, 20),
@@ -62,7 +70,7 @@ _LIMITS = {
 }
 
 # Settings that can only be changed by editing settings.json on the server
-READ_ONLY_VIA_API = {"library_roots", "api_port"}
+READ_ONLY_VIA_API = {"api_port", "dest_volume"}
 
 _TEMPLATE_FIELDS = {"artist", "album", "title", "track", "year", "ext_upper"}
 
@@ -144,6 +152,11 @@ class Settings:
             if expected is bool:
                 if not isinstance(value, bool):
                     raise SettingsError(f"{key} must be true/false")
+            elif expected is dict:
+                if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) and len(v) <= 40
+                                                          for k, v in value.items()):
+                    raise SettingsError(f"{key} must map names to short labels")
+                value = {k: v.strip() for k, v in value.items() if v.strip()}
             elif expected is list:
                 if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                     raise SettingsError(f"{key} must be a list of paths")
@@ -187,7 +200,12 @@ class Settings:
                 continue
             new_values[key] = self._coerce(key, value)
 
-        if new_values["dest_root"] != self.get("dest_root"):
+        if new_values["library_roots"] != self.get("library_roots"):
+            problems = validate_library_roots(new_values["library_roots"], self.get("library_roots"))
+            if problems:
+                raise SettingsError(" ".join(problems))
+        roots_changed = new_values["library_roots"] != self.get("library_roots")
+        if new_values["dest_root"] != self.get("dest_root") or (roots_changed and new_values["dest_root"]):
             problems = validate_destination_root(new_values["dest_root"], new_values["library_roots"])
             if problems:
                 raise SettingsError(" ".join(problems))

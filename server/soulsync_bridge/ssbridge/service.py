@@ -12,8 +12,9 @@ from .api import API_VERSION, ApiError, ApiServer, Router
 from .db import Database
 from .downloads import DownloadManager
 from .jobs import PlaylistEngine
-from .library import SOURCE_LIBRARY, SOURCE_SOULSYNC, LibraryIndex
+from .library import LibraryIndex
 from .paths import SafeRoot, free_bytes, validate_destination_root
+from .volumes import VolumeProbe, nearest_existing
 from .searches import SearchManager
 from .settings import READ_ONLY_VIA_API, Settings, SettingsError
 from .util import MainThreadCaller, guard, log, log_exception, setup_logging
@@ -41,7 +42,7 @@ def load_or_create_token(data_dir):
 class Service:
 
     def __init__(self, core, events, plugin_name="soulsync_bridge", nicotine_log=None, data_dir=None,
-                 adapter=None, start_api=True):
+                 adapter=None, start_api=True, probe=None):
         self.core = core
         self.events = events
         self.plugin_name = plugin_name
@@ -60,7 +61,8 @@ class Service:
         self.adapter = adapter
 
         get = self.settings.as_dict
-        self.library = LibraryIndex(self.data_dir, get)
+        self.probe = probe or VolumeProbe()
+        self.library = LibraryIndex(self.db, get, probe=self.probe)
         self.searches = SearchManager(adapter, self.main.call, get)
         self.downloads = DownloadManager(self.db, adapter, get, self.library, self.main.call)
         self.engine = PlaylistEngine(self.db, self.searches, self.downloads, self.library, get)
@@ -93,15 +95,36 @@ class Service:
             except SettingsError as error:
                 log("Could not use Nicotine+'s folders: %s", error, to_nicotine=True)
 
+    def _register_dest_volume(self, force=False):
+        """Remember which drive the destination is on (when it is first configured)."""
+        settings = self.settings.as_dict()
+        dest = settings["dest_root"]
+        if not dest or (settings["dest_volume"] and not force):
+            return
+        identity = self.probe.identify(nearest_existing(dest))
+        if identity is None or nearest_existing(dest) == "/":
+            return
+        self.settings.update({"dest_volume": identity["id"]}, from_api=False)
+        log("Download destination %s is on drive %s", dest, identity["id"], to_nicotine=True)
+
+    def _prepare_destination(self):
+        settings = self.settings.as_dict()
+        problems = validate_destination_root(settings["dest_root"], settings["library_roots"])
+        if not problems:
+            drive = self.library.destination_status()
+            if not drive["online"]:
+                problems.append(f"Destination drive unavailable: {drive['message']}")
+            else:
+                try:
+                    SafeRoot(settings["dest_root"]).ensure_root()
+                except OSError as error:
+                    problems.append(f"Cannot create destination folder: {error}")
+        return problems
+
     def start(self):
         self._apply_nicotine_defaults()
-        settings = self.settings.as_dict()
-        self.startup_problems = validate_destination_root(settings["dest_root"], settings["library_roots"])
-        if not self.startup_problems:
-            try:
-                SafeRoot(settings["dest_root"]).ensure_root()
-            except OSError as error:
-                self.startup_problems.append(f"Cannot create destination folder: {error}")
+        self._register_dest_volume()
+        self.startup_problems = self._prepare_destination()
         for problem in self.startup_problems:
             log("Destination problem: %s", problem, to_nicotine=True)
 
@@ -113,7 +136,7 @@ class Service:
             self._tick_id = self.events.schedule(1.0, guard(self.tick, "SoulSync tick"), repeat=True)
 
         if self._start_api:
-            self.api = ApiServer(self.build_router(), self.token, port=settings["api_port"])
+            self.api = ApiServer(self.build_router(), self.token, port=self.settings["api_port"])
             self.api.start()
 
         log("SoulSync Bridge %s started (data: %s)", __version__, self.data_dir, to_nicotine=True)
@@ -139,6 +162,11 @@ class Service:
         guard(self.engine.tick, "engine tick")()
         if self._ticks % 30 == 0:
             guard(self.searches.cleanup, "search cleanup")()
+            guard(self.library.check_volumes, "drive check")()
+            interval = float(self.settings["rescan_interval_h"]) * 3600
+            if interval and self.library.state == "ready" and \
+                    time.time() - (self.library.last_scan or 0) > interval:
+                self.library.scan_async()
 
     def on_download_finished(self, user, virtual_path, real_path):
         self.downloads.on_download_finished(user, virtual_path, real_path)
@@ -162,13 +190,16 @@ class Service:
         r("GET", "/api/nicotine/downloads", self.r_nicotine_downloads)
         r("GET", "/api/library/stats", self.r_library_stats)
         r("GET", "/api/library/artists", self.r_library_artists)
+        r("GET", "/api/library/albums", self.r_library_albums)
         r("GET", "/api/library/tracks", self.r_library_tracks)
+        r("GET", r"/api/library/track/(?P<id>\d+)", self.r_library_track)
         r("POST", "/api/library/rescan", self.r_library_rescan)
         r("POST", "/api/library/match", self.r_library_match)
         r("GET", "/api/jobs", self.r_jobs)
         r("POST", "/api/jobs", self.r_jobs_create)
         r("GET", r"/api/jobs/(?P<id>\d+)", self.r_job)
         r("POST", r"/api/jobs/(?P<id>\d+)/action", self.r_job_action)
+        r("POST", r"/api/jobs/(?P<id>\d+)/tracks/(?P<track>\d+)/action", self.r_job_track_action)
         r("GET", "/api/logs", self.r_logs)
         r("POST", "/api/admin/reload", self.r_reload)
         return router
@@ -199,6 +230,7 @@ class Service:
             "uptime": round(time.time() - self.started_at),
             "dest_root": settings["dest_root"],
             "dest_problems": validate_destination_root(settings["dest_root"], settings["library_roots"]),
+            "destination": self.library.destination_status(),
             "library_roots": settings["library_roots"],
             "space": {"free": free, "min_free": settings["min_free_gb"] * 1024 ** 3,
                       "reserved": self.downloads.space.get("reserved", 0),
@@ -216,7 +248,16 @@ class Service:
         return {"settings": self.settings.as_dict(), "read_only": sorted(READ_ONLY_VIA_API)}
 
     def r_settings_put(self, body, **_):
-        return {"settings": self.settings.update(body.get("settings", body))}
+        before = self.settings.as_dict()
+        after = self.settings.update(body.get("settings", body))
+        if after["dest_root"] != before["dest_root"]:
+            self._register_dest_volume(force=True)
+            problems = self._prepare_destination()
+            if problems:
+                log("Destination problem: %s", "; ".join(problems), to_nicotine=True)
+        if after["dest_root"] != before["dest_root"] or after["library_roots"] != before["library_roots"]:
+            self.library.scan_async()
+        return {"settings": self.settings.as_dict()}
 
     def r_search_start(self, body, **_):
         session = self.searches.start(body.get("query", ""), purpose="manual")
@@ -230,7 +271,27 @@ class Service:
                                        limit=min(5000, int(query.get("limit", 2000))))
         if result is None:
             raise ApiError(404, "Search not found or expired")
+        self._annotate_results(result["results"])
         return result
+
+    def _annotate_results(self, results):
+        """Mark search results that are (possibly) already in the library, on any drive."""
+        tolerance = self.settings["duration_tolerance_s"]
+        cache = {}
+        for item in results:
+            if "library" in item:
+                continue
+            duration = (item.get("quality") or {}).get("duration")
+            key = (item.get("title"), item.get("artist"), round(duration or 0))
+            if key not in cache:
+                match = self.library.match({"title": item.get("title") or "",
+                                            "artists": [item["artist"]] if item.get("artist") else [],
+                                            "duration_ms": (duration or 0) * 1000}, tolerance, fast=True)
+                entry = match["entry"]
+                cache[key] = None if entry is None else {
+                    "status": match["status"], "location": entry["location"], "path": entry["path"],
+                    "reasons": match["reasons"]}
+            item["library"] = cache[key]
 
     def r_search_stop(self, params, **_):
         return {"stopped": self.searches.stop(int(params["id"]))}
@@ -289,27 +350,44 @@ class Service:
         return self.library.stats()
 
     def r_library_artists(self, query, **_):
-        return {"artists": self.library.artists(query.get("source", SOURCE_LIBRARY))}
+        return {"artists": self.library.artists(location=query.get("location"))}
+
+    def r_library_albums(self, query, **_):
+        return {"albums": self.library.albums(artist=query.get("artist"), location=query.get("location"))}
 
     def r_library_tracks(self, query, **_):
-        return {"tracks": self.library.tracks(query.get("source", SOURCE_LIBRARY), artist=query.get("artist"),
-                                              query=query.get("q"), limit=min(20000, int(query.get("limit", 5000))))}
+        return {"tracks": self.library.tracks(artist=query.get("artist"), album=query.get("album"),
+                                              query=query.get("q"), location=query.get("location"),
+                                              limit=min(20000, int(query.get("limit", 5000))))}
 
-    def r_library_rescan(self, **_):
-        return {"started": self.library.scan_async()}
+    def r_library_track(self, params, **_):
+        track = self.library.track(int(params["id"]))
+        if track is None:
+            raise ApiError(404, "Track not found")
+        return track
+
+    def r_library_rescan(self, body, **_):
+        root = body.get("root") or None
+        return {"started": self.library.scan_async(only=root, accept=bool(body.get("accept")))}
 
     def r_library_match(self, body, **_):
+        """Read-only: which of these tracks are already on one of the library drives?"""
         tracks = body.get("tracks") or []
         tolerance = self.settings["duration_tolerance_s"]
         results = []
         for index, track in enumerate(tracks):
-            entry, confidence = self.library.match(track, tolerance)
+            match = self.library.match(track, tolerance)
+            entry = match["entry"]
             results.append({
                 "index": index,
-                "status": "existing" if entry else "missing",
-                "source": entry["source"] if entry else None,
+                "status": match["status"],
+                "location": entry["location"] if entry else None,
                 "path": entry["path"] if entry else None,
-                "confidence": confidence,
+                "title": entry["title"] if entry else None,
+                "artist": entry["artist"] if entry else None,
+                "online": entry["online"] if entry else None,
+                "confidence": match["confidence"],
+                "reasons": match["reasons"],
             })
         return {"results": results, "library_state": self.library.state}
 
@@ -335,6 +413,14 @@ class Service:
             raise ApiError(404, "Job not found") from error
         job = self.db.get_job(int(params["id"]))
         return self.engine.public_job(job) if job else {"deleted": True}
+
+    def r_job_track_action(self, params, body, **_):
+        try:
+            self.main.call(self.engine.track_action, int(params["id"]), int(params["track"]), body.get("action"),
+                           timeout=30)
+        except KeyError as error:
+            raise ApiError(404, "Track not found") from error
+        return self.engine.public_job(self.db.get_job(int(params["id"])), include_tracks=True)
 
     def r_logs(self, query, **_):
         lines = min(2000, int(query.get("lines", 200)))

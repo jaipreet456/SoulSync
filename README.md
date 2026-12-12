@@ -3,12 +3,12 @@
 A Linux desktop app (GTK 4 + libadwaita) that drives **Nicotine+ running on your own server**:
 
 - **Manual Search**: search Soulseek through the server's Nicotine+. Results are sortable and filterable, with format, bitrate, sample rate, bit depth, size, user and slot availability. Select several files and download them.
-- **Playlist Sync**: paste a public Apple Music playlist link. SoulSync reads it, checks your existing collection, and finds the missing tracks in the best available quality (DSD → hi-res → CD lossless → optional MP3 320/AAC). It verifies each download (fake-lossless detection) and falls back to the next candidate if one fails.
+- **Playlist Sync**: paste a public Apple Music playlist link. SoulSync reads it, checks your whole collection (every drive), and finds the missing tracks in the best available quality (DSD → hi-res → CD lossless → optional MP3 320/AAC). It verifies each download (fake-lossless detection) and falls back to the next candidate if one fails.
 - **Downloads**: live progress, speed and ETA, with pause, resume, retry and cancel. Downloads run **on the server** and continue while the laptop is off.
-- **Library**: read-only browser for your collection and for SoulSync's own folder.
-- **Dashboard** and **Settings**: destination folder, free-space minimum (default 5 GB), quality rules, timeouts.
+- **Library**: one combined, read-only library across all your music folders and drives (for example an SSD and an HDD). Each track shows which drive it is on and its full path.
+- **Dashboard** and **Settings**: library folders, destination folder, free-space minimum (default 5 GB), quality rules, timeouts.
 
-Everything SoulSync downloads goes into **`<Nicotine+ download folder>/SoulSync-Test/Artist/Album/Track.ext`**. Your existing music is never modified, moved, renamed, deleted or merged into, and files are never overwritten.
+Everything SoulSync downloads goes into **`<download folder>/Artist/Album/Track.ext`**. By default the download folder is `<Nicotine+ download folder>/SoulSync-Test`; it can be any new folder, including one on another drive. Your existing music is never modified, moved, renamed, deleted or merged into, and files are never overwritten.
 
 ## How it fits together
 
@@ -35,9 +35,20 @@ The server part is a Nicotine+ plugin (`server/soulsync_bridge`). It uses Nicoti
 
 - **Ctrl+F** jumps to Search; **Alt+1…6** switches pages.
 - **Search:** results arrive over about 15–60 s. *Select best per file name* picks the highest-quality copy of each distinct file. Hover a quality badge to see why a file was scored that way. Red badges mean the size doesn't fit the claimed format.
-- **Playlist Sync → New Sync:** after loading a playlist, tracks already in your collection are marked *In library*. Use *Missing only* to sync just the missing ones. Progress is under *Sync Jobs*, and you can close the app while a job runs.
+- **Playlist Sync → New Sync:** after loading a playlist, tracks already on any of your library drives are marked *In library · SSD* (or *HDD*), whichever drive downloads go to. Use *Missing only* to sync just the missing ones. Progress is under *Sync Jobs*, and you can close the app while a job runs.
+- **Possible match:** a track that may be the one you have, but differs in remaster or edition, ISRC or length, is never downloaded automatically. Select it in *Sync Jobs* to see why, then choose *Mark as in library* or *Download anyway*. Live, demo, acoustic, remix, radio-edit, re-recorded and *Taylor's Version* tracks are always treated as different recordings; the same recording in another format (MP3, FLAC, DSD) counts as already owned.
+- **Search:** the *Library* column marks files you already have (*Have · SSD*) or may have (*Maybe*); downloading one of them asks first.
 - **Rejected** downloads (playlist mode) go to `SoulSync-Test/.quarantine/`, with the reason in Downloads → Details. Manual downloads are never rejected, only flagged.
 - If free space drops to the minimum, SoulSync pauses its downloads (*Waiting for space*) and resumes them when space is available again. It never deletes anything.
+
+### Music on more than one drive
+
+1. On the server, create a music folder on the new drive, owned by the account that runs Nicotine+ (for example `<mount point>/Music`). SoulSync does not create folders outside its own download folder.
+2. In SoulSync, *Settings → Library folders*: add that folder. All folders appear as one library; the *Storage* column shows where each file is.
+3. Optionally set *Settings → Download folder* to a new folder inside it (for example `<mount point>/Music/SoulSync-Test`). SoulSync records which drive that is.
+4. Optionally share the new folder in Nicotine+ yourself; SoulSync doesn't change Nicotine+'s shares.
+
+If a drive is unplugged or not mounted, its tracks stay in the library (marked unavailable) and still count as "already in library"; downloads to it wait (*Waiting for drive*) and nothing is written to the empty mount point. When the drive returns, SoulSync notices within a minute and rescans it.
 
 ## Limitations
 
