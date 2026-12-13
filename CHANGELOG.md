@@ -24,6 +24,7 @@ All notable changes to SoulSync are recorded here. The format follows [Keep a Ch
 - "Song (Remastered Version)" no longer counts as a different song from "Song" only because of the word *version*; "Song (Re-Recorded)" is no longer treated as the original.
 
 ### Documentation
+- `server-authorize-keys.sh --deploy-only` re-adds just the deploy key for updates, leaving the tunnel key line untouched. SERVER_SETUP.md: update procedure uses it and backs up the database first.
 - Added `docs/TROUBLESHOOTING.md`: diagnosing and fixing "Online but zero search results" (stale Soulseek server registration; fixed by Disconnect → Connect, no restart). Linked from the README and the architecture notes.
 
 ### Fixed
