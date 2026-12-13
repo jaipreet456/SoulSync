@@ -9,6 +9,7 @@
 # Run the generated script on the server AS the account that runs Nicotine+:
 #     bash server-authorize-keys.sh              # install tunnel + deploy keys
 #     bash server-authorize-keys.sh --tunnel-only # install only the tunnel key
+#     bash server-authorize-keys.sh --deploy-only # (re-)add only the deploy key; tunnel key untouched
 #     bash server-authorize-keys.sh --remove-deploy
 #     bash server-authorize-keys.sh --revoke      # remove every SoulSync key
 #
@@ -48,7 +49,7 @@ case "$mode" in
         [ -x /usr/bin/nc ] || { echo "Missing /usr/bin/nc (package netcat-openbsd). Nothing changed." >&2; exit 1; }
         ;;
 esac
-if [ "$mode" = "install" ] && [ ! -x /usr/bin/rrsync ]; then
+if { [ "$mode" = "install" ] || [ "$mode" = "--deploy-only" ]; } && [ ! -x /usr/bin/rrsync ]; then
     echo "Missing /usr/bin/rrsync (package rsync). Nothing changed." >&2
     exit 1
 fi
@@ -81,6 +82,12 @@ case "$mode" in
             echo "$DEPLOY_LINE" >> "$AK"
             echo "Added deploy key (rsync into $PLUGIN_DIR only; symlinks neutralised)."
         fi
+        ;;
+    --deploy-only)
+        mkdir -p "$PLUGIN_DIR"
+        remove_tag "soulsync-deploy@"
+        echo "$DEPLOY_LINE" >> "$AK"
+        echo "Added deploy key (rsync into $PLUGIN_DIR only; symlinks neutralised). The tunnel key is unchanged."
         ;;
     --remove-deploy)
         remove_tag "soulsync-deploy@"

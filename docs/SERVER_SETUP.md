@@ -111,7 +111,7 @@ These checks ran against a throwaway `sshd` (OpenSSH 10.x, default forwarding se
 6. **Enable it**: Nicotine+ → *Preferences → Plugins →* tick **SoulSync Bridge**. The log shows `SoulSync Bridge … started`.
 7. **Start the app** (laptop). It pairs automatically through the tunnel key.
 
-**Updating the plugin later:** re-add the deploy key (step 3 without `--tunnel-only`), run `scripts/deploy.sh`, then remove the key again (step 5). `deploy.sh` asks the running bridge to reload itself; Nicotine+ is not restarted.
+**Updating the plugin later:** re-add only the deploy key (`bash server-authorize-keys.sh --deploy-only`; the tunnel key is left untouched), run `scripts/deploy.sh`, then remove the key again (step 5). Before updating, back up the bridge's database with SQLite's online backup (it is in WAL mode, so don't copy the open file), e.g. as `<nicotine-user>`: `python3 -c 'import sqlite3,os; d=os.path.expanduser("~/.local/share/soulsync/"); sqlite3.connect(d+"soulsync.db").backup(sqlite3.connect(d+"soulsync-backup.db"))'`. `deploy.sh` asks the running bridge to reload itself; Nicotine+ is not restarted.
 
 ## Revoking access
 
