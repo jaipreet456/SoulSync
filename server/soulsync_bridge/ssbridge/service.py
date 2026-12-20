@@ -200,6 +200,9 @@ class Service:
         r("GET", r"/api/jobs/(?P<id>\d+)", self.r_job)
         r("POST", r"/api/jobs/(?P<id>\d+)/action", self.r_job_action)
         r("POST", r"/api/jobs/(?P<id>\d+)/tracks/(?P<track>\d+)/action", self.r_job_track_action)
+        r("GET", r"/api/jobs/(?P<id>\d+)/review", self.r_job_review)
+        r("POST", r"/api/jobs/(?P<id>\d+)/quality", self.r_job_quality)
+        r("POST", r"/api/jobs/(?P<id>\d+)/confirm", self.r_job_confirm)
         r("GET", "/api/logs", self.r_logs)
         r("POST", "/api/admin/reload", self.r_reload)
         return router
@@ -397,7 +400,7 @@ class Service:
 
     def r_jobs_create(self, body, **_):
         job_id = self.engine.create_job(body.get("name"), body.get("source_url"), body.get("tracks") or [],
-                                        meta=body.get("meta") or {})
+                                        meta=body.get("meta") or {}, review=bool(body.get("review")))
         return self.engine.public_job(self.db.get_job(job_id), include_tracks=True)
 
     def r_job(self, params, **_):
@@ -417,10 +420,34 @@ class Service:
     def r_job_track_action(self, params, body, **_):
         try:
             self.main.call(self.engine.track_action, int(params["id"]), int(params["track"]), body.get("action"),
-                           timeout=30)
+                           body.get("candidate"), timeout=30)
         except KeyError as error:
             raise ApiError(404, "Track not found") from error
         return self.engine.public_job(self.db.get_job(int(params["id"])), include_tracks=True)
+
+    def r_job_review(self, params, **_):
+        """Pre-download review: progress, breakdown, sizes and free space (read-only)."""
+        try:
+            return self.engine.plan(int(params["id"]))
+        except KeyError as error:
+            raise ApiError(404, "Job not found") from error
+
+    def r_job_quality(self, params, body, **_):
+        try:
+            self.main.call(self.engine.set_quality, int(params["id"]), body.get("ceiling"), timeout=30)
+        except KeyError as error:
+            raise ApiError(404, "Job not found") from error
+        return self.engine.plan(int(params["id"]))
+
+    def r_job_confirm(self, params, **_):
+        """The user's "Download". 409 (and nothing downloaded) if the free-space reserve would be broken."""
+        try:
+            self.main.call(self.engine.confirm, int(params["id"]), timeout=30)
+        except KeyError as error:
+            raise ApiError(404, "Job not found") from error
+        except ValueError as error:
+            raise ApiError(409, str(error)) from error
+        return self.engine.plan(int(params["id"]))
 
     def r_logs(self, query, **_):
         lines = min(2000, int(query.get("lines", 200)))

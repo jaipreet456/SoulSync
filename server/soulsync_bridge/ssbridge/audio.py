@@ -324,3 +324,47 @@ def match_candidate(track, result, settings):
         reasons.extend(quality["flags"])
 
     return score, reasons
+
+
+# Download size (pre-download review) #
+
+QUALITY_RANK = {"dsd": 3, "hires": 2, "lossless": 1, "lossy": 0}
+QUALITY_CEILINGS = {"best": 3, "hires": 2, "lossless": 1, "lossy": 0}
+
+# Typical compressed size of lossless audio relative to raw PCM (FLAC/ALAC); WAV/AIFF are uncompressed
+_LOSSLESS_RATIO = 0.6
+_UNCOMPRESSED_EXTS = {"wav", "aiff", "aif", "aifc"}
+
+
+def within_ceiling(quality, ceiling):
+    """Is a candidate's quality level at or below the chosen ceiling ("best" allows everything)?"""
+    limit = QUALITY_CEILINGS.get(ceiling or "best", 3)
+    return QUALITY_RANK.get((quality or {}).get("kind"), 0) <= limit
+
+
+def candidate_size(candidate, track_duration_ms=None):
+    """(bytes, exact) for a download candidate.
+
+    ``exact`` is True when the source reported the file's size (that is the
+    file Nicotine+ will fetch).  Otherwise the size is estimated from the
+    length (the candidate's own, else the playlist's) and the audio format,
+    and ``exact`` is False.  Returns (None, False) if nothing is known.
+    """
+    size = int(candidate.get("size") or 0)
+    if size > 0:
+        return size, True
+    quality = candidate.get("quality") or {}
+    duration = quality.get("duration") or ((track_duration_ms or 0) / 1000.0)
+    if not duration:
+        return None, False
+    kind = quality.get("kind")
+    ext = extension(candidate.get("path") or "")
+    rate, depth, bitrate = quality.get("sample_rate"), quality.get("bit_depth"), quality.get("bitrate")
+    if kind == "dsd":
+        bits_per_second = (rate or 2_822_400) * 2                       # 1 bit per sample, stereo
+    elif kind in ("hires", "lossless"):
+        pcm = (rate or (96_000 if kind == "hires" else 44_100)) * (depth or (24 if kind == "hires" else 16)) * 2
+        bits_per_second = pcm if ext in _UNCOMPRESSED_EXTS else pcm * _LOSSLESS_RATIO
+    else:
+        bits_per_second = (bitrate or 320) * 1000
+    return int(bits_per_second * duration / 8), False

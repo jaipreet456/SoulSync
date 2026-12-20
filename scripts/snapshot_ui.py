@@ -40,6 +40,25 @@ def save_png(window, path):
             print(f"  wide page {name}: min width {minimum}", flush=True)
 
 
+class WaitUntil:
+    """A step that waits (polling once a second) until *predicate* is true, then continues."""
+
+    def __init__(self, predicate, timeout=60):
+        self.predicate, self.left = predicate, timeout
+
+    def start(self, then):
+        def poll():
+            if self.predicate() or self.left <= 0:
+                if self.left <= 0:
+                    print("wait timed out", flush=True)
+                then()
+                return False
+            self.left -= 1
+            return True
+
+        GLib.timeout_add(1000, poll)
+
+
 def main():
     out = sys.argv[1]
     playlist_html = sys.argv[2] if len(sys.argv) > 2 else None
@@ -83,17 +102,34 @@ def main():
     step(0.5, show_playlist)
     step(4, lambda: save_png(win(), f"{out}/04-playlist.png"))
     step(0.5, lambda: win().pages["playlist"]._start_sync())
-    step(14, lambda: save_png(win(), f"{out}/05-playlist-job.png"))
+    step(5, lambda: save_png(win(), f"{out}/05-review-analyzing.png"))
 
-    def select_possible():
-        page = win().pages["playlist"]
-        for index in range(page.job_tracks.sort_model.get_n_items()):
-            if page.job_tracks.sort_model.get_item(index).data["state"] == "possible":
-                page.job_tracks.selection.select_item(index, True)
-                break
+    def select_category(category):
+        review = win().pages["playlist"].review
+        model = review.table.sort_model
+        for index in range(model.get_n_items()):
+            if model.get_item(index).data["category"] == category:
+                review.table.selection.select_item(index, True)
+                return
 
-    step(0.5, select_possible)
-    step(2, lambda: save_png(win(), f"{out}/05b-possible-match.png"))
+    def set_reserve(gb):
+        win().call(lambda api: api.update_settings({"min_free_gb": gb}), lambda _r: win().pages["playlist"].review
+                   .refresh())
+
+    def review_ready():
+        review = win().pages["playlist"].review
+        return bool(review.plan) and review.plan["job"]["status"] == "review"
+
+    step(1, WaitUntil(review_ready, timeout=90))
+    step(1, lambda: select_category("download"))
+    step(2, lambda: save_png(win(), f"{out}/05b-review-candidates.png"))
+    step(0.5, lambda: select_category("possible"))
+    step(2, lambda: save_png(win(), f"{out}/05c-review-possible.png"))
+    step(0.5, lambda: set_reserve(1000))          # simulate "not enough space" on the dev bridge only
+    step(4, lambda: save_png(win(), f"{out}/05d-review-no-space.png"))
+    step(0.5, lambda: set_reserve(5))
+    step(4, lambda: win().pages["playlist"].review._do_confirm())
+    step(6, lambda: save_png(win(), f"{out}/05e-after-confirm.png"))
 
     step(0.5, lambda: win().navigate("library"))
     step(3, lambda: save_png(win(), f"{out}/06-library.png"))
@@ -122,6 +158,9 @@ def main():
             run_steps(index + 1)
             return False
 
+        if isinstance(func, WaitUntil):
+            func.start(lambda: run_steps(index + 1))
+            return False
         GLib.timeout_add(int(delay * 1000), fire)
         return False
 

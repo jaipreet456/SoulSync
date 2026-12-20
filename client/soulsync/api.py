@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 
 # The bridge API this app was written for (server: ssbridge.api.API_VERSION)
-API_VERSION = 2
+API_VERSION = 3
 
 
 class ApiError(Exception):
@@ -126,9 +126,10 @@ class BridgeApi:
     def jobs(self):
         return self.get("/api/jobs")
 
-    def create_job(self, name, source_url, tracks, meta=None):
+    def create_job(self, name, source_url, tracks, meta=None, review=False):
+        """With *review* the server only analyses the playlist; nothing is downloaded until job_confirm()."""
         return self.post("/api/jobs", {"name": name, "source_url": source_url, "tracks": tracks,
-                                       "meta": meta or {}})
+                                       "meta": meta or {}, "review": bool(review)})
 
     def job(self, job_id):
         return self.get(f"/api/jobs/{job_id}")
@@ -136,8 +137,20 @@ class BridgeApi:
     def job_action(self, job_id, action):
         return self.post(f"/api/jobs/{job_id}/action", {"action": action})
 
-    def job_track_action(self, job_id, track_id, action):
-        return self.post(f"/api/jobs/{job_id}/tracks/{track_id}/action", {"action": action})
+    def job_track_action(self, job_id, track_id, action, candidate=None):
+        body = {"action": action}
+        if candidate is not None:
+            body["candidate"] = candidate
+        return self.post(f"/api/jobs/{job_id}/tracks/{track_id}/action", body)
+
+    def job_review(self, job_id):
+        return self.get(f"/api/jobs/{job_id}/review")
+
+    def job_quality(self, job_id, ceiling):
+        return self.post(f"/api/jobs/{job_id}/quality", {"ceiling": ceiling})
+
+    def job_confirm(self, job_id):
+        return self.post(f"/api/jobs/{job_id}/confirm")
 
     def logs(self, lines=200):
         return self.get("/api/logs", lines=lines)
