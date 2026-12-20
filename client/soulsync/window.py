@@ -7,6 +7,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from . import connection as conn  # noqa: E402
+from . import jobcontrol  # noqa: E402
 from .api import API_VERSION, ApiError  # noqa: E402
 from .widgets import run_async  # noqa: E402
 
@@ -28,6 +29,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_default_size(config.window_width, config.window_height)
         self.set_size_request(760, 520)
         self.connection = conn.Connection(config, on_change=self._on_connection_change_thread)
+        self._cancelling = set()      # job ids with a cancel waiting for the server's confirmation
         self.pages = {}
         self.current = None
 
@@ -226,11 +228,60 @@ class MainWindow(Adw.ApplicationWindow):
             if on_error is not None:
                 on_error(error)
             elif not quiet:
-                self.toast(str(error))
-            if isinstance(error, ApiError) and error.status in (0, 401):
-                self.connection.reconnect()
+                self.toast(self.describe_error(error))
+            if isinstance(error, ApiError):
+                if error.status == 401:
+                    self.connection.reconnect()          # token changed on the server: pair again
+                elif error.kind in ("timeout", "connection"):
+                    # Only a failed health check rebuilds the tunnel; one slow or broken request never does
+                    self.connection.check_health()
 
         run_async(lambda: func(api), on_done, error_handler)
+
+    def cancel_job(self, job_id, on_done=None):
+        """Cancel a playlist job and report it only once the server confirms nothing of it is still running.
+
+        Keeps asking (cancel is idempotent on the server) through timeouts, lost
+        replies and reconnects.  *on_done(answer)* gets the server's answer, or
+        None if the cancel could not be confirmed.
+        """
+        if job_id in self._cancelling:
+            self.toast("Already cancelling this playlist…")
+            return
+        self._cancelling.add(job_id)
+        status = Adw.Toast(title="Cancelling…", timeout=0)
+        self.toasts.add_toast(status)
+        connection = self.connection
+
+        def get_api():
+            return connection.api if connection.connected else None
+
+        def progress(text):
+            GLib.idle_add(lambda: status.set_title(GLib.markup_escape_text(text)) and False)
+
+        def finish(answer, error=None):
+            self._cancelling.discard(job_id)
+            status.dismiss()
+            if error is None:
+                self.toast(jobcontrol.confirmed_text(answer), timeout=6)
+            else:
+                dialog = Adw.AlertDialog(heading="Cancel not confirmed", body=self.describe_error(error))
+                dialog.add_response("ok", "OK")
+                dialog.present(self)
+            if on_done is not None:
+                on_done(answer)
+
+        run_async(lambda: jobcontrol.confirm_cancel(get_api, job_id, on_progress=progress),
+                  finish, lambda error: finish(None, error))
+
+    @staticmethod
+    def describe_error(error):
+        """Error text that says whether one request failed or the connection to the server is in trouble."""
+        if isinstance(error, ApiError) and error.kind == "timeout":
+            return f"Request timed out: {error}"
+        if isinstance(error, ApiError) and error.kind == "connection":
+            return f"Connection problem: {error} Checking the connection…"
+        return str(error)
 
     def toast(self, message, timeout=4):
         toast = Adw.Toast(title=GLib.markup_escape_text(str(message)), timeout=timeout)

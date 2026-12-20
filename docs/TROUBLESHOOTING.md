@@ -16,6 +16,10 @@ All of these appear together:
 
 The common thread: everything **your client starts** works (logging in, sending searches, opening connections to other users), but nothing **another user starts** reaches you. Search results, a queued download starting, and someone downloading from you all depend on the other user contacting you.
 
+### What SoulSync does
+
+When three or more searches in a row receive nothing at all, SoulSync assumes Soulseek isn't delivering results rather than that the songs are unavailable. The songs searched meanwhile are searched again later instead of being marked *not found*, automatic searching pauses (1, 2, 5, then 10 minutes), and the playlist review says: *The last N Soulseek searches returned no results at all…*. As soon as a search receives anything, searching continues normally. Fix the cause below; the analysis then completes on its own.
+
 ### Diagnosis
 
 1. **Rule out SoulSync.** In SoulSync, a search with no results also shows zero *dropped* results (video, non-audio, filtered). If the same search is empty in Nicotine+'s own Search tab, the problem is not in the bridge. The bridge only reads result messages that Nicotine+ has already received.
@@ -33,6 +37,10 @@ The common thread: everything **your client starts** works (logging in, sending 
 **Hypothesis, supported by the fix:** after a very long-lived server session (in the observed case about eight weeks without a reconnect), the Soulseek server's record of the account went stale. It reported the account as offline (`0.0.0.0`) to other users while the client's own connection kept working. Other clients stop as soon as the server says a user is offline: they don't connect directly, and they don't ask the server to relay a connection.
 
 It hits hardest when the listening port is **closed** (no port forwarding and no working UPnP). Then every connection from another user has to come through the server's relay, and the relay depends on the server listing you correctly. Why the server lost the record isn't known; a fresh login cleared it.
+
+### Check first, without searching
+
+`/ip <your username>` (step 2 above) sends no search and changes nothing. It is the quickest way to tell this problem apart from songs that are simply not shared at the moment.
 
 ### Fix: reconnect to the server (no restart)
 
@@ -100,3 +108,11 @@ If a scan suddenly finds no files, or less than half of the previous count, the 
 ### A drive was replaced or reformatted
 
 A new filesystem has a new UUID, so SoulSync reports the folder as being "on a different drive than expected". Remove the folder in *Settings → Library folders* and add it again. If it is the download folder, set it again in Settings. SoulSync then records the new drive.
+
+## "Request timed out" or "Connection problem" in the app
+
+- **Request timed out**: the server did not answer one request in time. The connection is usually fine, and the server may still finish the request (for example a *Download* or *Cancel*). The app checks the connection in the background with a short ping and keeps it if the ping answers. Other requests are not affected.
+- **Connection problem**: the connection broke during a request. The app checks the connection; only if the bridge does not answer is the SSH connection rebuilt ("Connection to the server lost — reconnecting…" in the status bar).
+- **Cancel** is shown as done only after the server confirms that nothing of the playlist is searching or downloading. If the connection is interrupted, the app keeps asking (up to 2 minutes, also across a reconnect). *Cancel not confirmed* means exactly that: the playlist may still be running on the server. Open the playlist's job and cancel again once connected.
+
+The bridge log (`~/.local/share/soulsync/bridge.log` on the server, or Settings → *View log* in the app) records requests that took 5 s or more, and requests the app had stopped waiting for, one line each.

@@ -225,6 +225,11 @@ class Database:
     def job_tracks(self, job_id):
         return self.query("SELECT * FROM job_tracks WHERE job_id = ? ORDER BY idx", (job_id,))
 
+    def job_track_states(self, job_id):
+        """Light rows for the engine's frequent checks: no candidates or pools, and ``artists_json`` undecoded."""
+        return self.query("SELECT id, idx, state, title, artists AS artists_json, search_token, download_id "
+                          "FROM job_tracks WHERE job_id = ? ORDER BY idx", (job_id,))
+
     def get_track(self, track_id):
         return self.query_one("SELECT * FROM job_tracks WHERE id = ?", (track_id,))
 

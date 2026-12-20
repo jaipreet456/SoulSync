@@ -549,8 +549,8 @@ class ReviewView:
         dialog.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("no")
         dialog.set_close_response("no")
-        dialog.connect("response", lambda _d, response: response == "yes" and self.page.call(
-            lambda api: api.job_action(job_id, "cancel"), self._after_change))
+        dialog.connect("response", lambda _d, response: response == "yes" and self.page.window.cancel_job(
+            job_id, self._after_change))
         dialog.present(self.page.window)
 
     def _confirm(self):

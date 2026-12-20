@@ -30,6 +30,11 @@ CONNECTING = "connecting"
 CONNECTED = "connected"
 ERROR = "error"
 
+HEALTH_TIMEOUT = 8         # seconds for one health-check ping
+HEALTH_ATTEMPTS = 2
+MAX_SESSIONS = 8           # concurrent SSH sessions per tunnel (sshd allows 10 by default, incl. the master's)
+ORPHAN_GRACE_S = 3         # after the app closed a request: time for the reply to finish before the session ends
+
 
 def _pump_socket_to_pipe(sock, pipe):
     try:
@@ -64,19 +69,37 @@ def _pump_pipe_to_socket(pipe, sock):
             pass
 
 
+def _peer_closed(conn):
+    """Has the app closed this (not yet relayed) connection?"""
+    try:
+        return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 class StdioRelay:
     """Local TCP listener; each connection is relayed through one SSH session (``connect``)."""
 
-    def __init__(self, ssh_command):
+    def __init__(self, ssh_command, max_sessions=MAX_SESSIONS):
         self._ssh_command = ssh_command        # list: ssh … user@host connect
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.bind(("127.0.0.1", 0))
-        self._server.listen(16)
+        self._server.listen(64)
         self.port = self._server.getsockname()[1]
         self._closed = threading.Event()
         self._procs = set()
         self._lock = threading.Lock()
+        # More concurrent requests than this wait for a free session instead of being refused by sshd
+        self._sessions = threading.BoundedSemaphore(max_sessions)
+        self.waiting = 0                       # requests waiting for a free session
         threading.Thread(target=self._accept_loop, name="SoulSyncRelay", daemon=True).start()
+
+    @property
+    def active_sessions(self):
+        with self._lock:
+            return sum(1 for proc in self._procs if proc.poll() is None)
 
     def _accept_loop(self):
         while not self._closed.is_set():
@@ -87,6 +110,25 @@ class StdioRelay:
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _handle(self, conn):
+        with self._lock:
+            self.waiting += 1
+        try:
+            while not self._sessions.acquire(timeout=1.0):
+                if self._closed.is_set() or _peer_closed(conn):
+                    conn.close()           # the app gave up waiting, or the tunnel is being replaced
+                    return
+        finally:
+            with self._lock:
+                self.waiting -= 1
+        try:
+            if self._closed.is_set() or _peer_closed(conn):
+                conn.close()
+                return
+            self._relay(conn)
+        finally:
+            self._sessions.release()
+
+    def _relay(self, conn):
         try:
             proc = subprocess.Popen(self._ssh_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
@@ -96,14 +138,23 @@ class StdioRelay:
         with self._lock:
             self._procs.add(proc)
         upstream = threading.Thread(target=_pump_socket_to_pipe, args=(conn, proc.stdin), daemon=True)
+        downstream = threading.Thread(target=_pump_pipe_to_socket, args=(proc.stdout, conn), daemon=True)
         upstream.start()
-        _pump_pipe_to_socket(proc.stdout, conn)
-        upstream.join(5)
+        downstream.start()
+        # The app closes its side when it has the whole reply, or when it stops waiting (its time limit).  In the
+        # second case the server may still be working; nobody will read the reply, so end the session instead of
+        # keeping an SSH session open until the server finishes.
+        upstream.join()
+        downstream.join(ORPHAN_GRACE_S)
+        if downstream.is_alive() and proc.poll() is None:
+            proc.kill()
+            downstream.join(5)
         conn.close()
         try:
             proc.wait(5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(5)
         with self._lock:
             self._procs.discard(proc)
 
@@ -136,6 +187,8 @@ class Connection:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
+        self._checking = False     # a health check is running
+        self._generation = 0       # counts connections, so a late check can't tear down a newer one
 
     # Public #
 
@@ -159,6 +212,57 @@ class Connection:
     def reconnect(self):
         self._kill_tunnel()
         self._wake.set()
+
+    def check_health(self, on_result=None):
+        """A request failed (timeout or broken connection): is the connection itself still healthy?
+
+        Pings the bridge with a fresh, short request.  Only if that fails too is
+        the tunnel rebuilt; a slow or interrupted request alone never tears down
+        the connection (which would also break every other request in flight).
+        A ping that fails while every SSH session is in use (requests are
+        queued) means "busy", not "broken": nothing is torn down.  A dead
+        network still ends the SSH master through its keepalives (about 45 s),
+        and the connection loop then reconnects.
+
+        Runs in the background, one check at a time.  *on_result(healthy)* is
+        called from that thread: True or False, or None if nothing was decided
+        (a check was already running, the app isn't connected, or the
+        connection is busy).
+        """
+        with self._lock:
+            if self._checking or self.state != CONNECTED or self.api is None:
+                busy = True
+            else:
+                busy, self._checking = False, True
+                api, generation, relay = self.api, self._generation, self._relay
+        if busy:
+            if on_result:
+                on_result(None)
+            return
+
+        def check():
+            healthy = False
+            try:
+                for attempt in range(HEALTH_ATTEMPTS):
+                    try:
+                        BridgeApi(api.base_url, None).ping(timeout=HEALTH_TIMEOUT)
+                        healthy = True
+                        break
+                    except ApiError:
+                        if attempt + 1 < HEALTH_ATTEMPTS and not self._stop.wait(1.0):
+                            continue
+                if not healthy and relay is not None and relay.waiting > 0:
+                    healthy = None             # every session busy: slow, not broken
+                elif not healthy and generation == self._generation and not self._stop.is_set():
+                    self._set_state(ERROR, "Connection to the server lost — reconnecting…")
+                    self.reconnect()
+            finally:
+                with self._lock:
+                    self._checking = False
+            if on_result:
+                on_result(healthy)
+
+        threading.Thread(target=check, name="SoulSyncHealth", daemon=True).start()
 
     @property
     def connected(self):
@@ -293,6 +397,7 @@ class Connection:
                 else:
                     base = self._open_tunnel()
                 self.api = self._authenticate(base)
+                self._generation += 1
                 where = self.config.host if self.config.connection == "ssh" else base
                 self._set_state(CONNECTED, f"Connected to {where}")
                 backoff = 2

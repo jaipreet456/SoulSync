@@ -19,6 +19,8 @@ from .searches import SearchManager
 from .settings import READ_ONLY_VIA_API, Settings, SettingsError
 from .util import MainThreadCaller, guard, log, log_exception, setup_logging
 
+MATCH_YIELD_EVERY = 25       # library check: let other threads run every this many tracks
+
 
 def default_data_dir():
     base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
@@ -53,6 +55,7 @@ class Service:
         self.settings = Settings(self.data_dir)
         self.token = load_or_create_token(self.data_dir)
         self.main = MainThreadCaller(events.invoke_main_thread if events is not None else None)
+        self._match_lock = threading.Lock()
         self.db = Database(self.data_dir)
 
         if adapter is None:
@@ -376,25 +379,36 @@ class Service:
         return {"started": self.library.scan_async(only=root, accept=bool(body.get("accept")))}
 
     def r_library_match(self, body, **_):
-        """Read-only: which of these tracks are already on one of the library drives?"""
+        """Read-only: which of these tracks are already on one of the library drives?
+
+        One check at a time (a repeated request waits instead of competing for
+        the CPU with Nicotine+), and it pauses briefly every few tracks so
+        Nicotine+'s threads are never starved.
+        """
         tracks = body.get("tracks") or []
         tolerance = self.settings["duration_tolerance_s"]
         results = []
-        for index, track in enumerate(tracks):
-            match = self.library.match(track, tolerance)
-            entry = match["entry"]
-            results.append({
-                "index": index,
-                "status": match["status"],
-                "location": entry["location"] if entry else None,
-                "path": entry["path"] if entry else None,
-                "title": entry["title"] if entry else None,
-                "artist": entry["artist"] if entry else None,
-                "online": entry["online"] if entry else None,
-                "confidence": match["confidence"],
-                "reasons": match["reasons"],
-            })
+        with self._match_lock:
+            for index, track in enumerate(tracks):
+                if index and index % MATCH_YIELD_EVERY == 0:
+                    time.sleep(0)
+                results.append(self._match_result(index, track, tolerance))
         return {"results": results, "library_state": self.library.state}
+
+    def _match_result(self, index, track, tolerance):
+        match = self.library.match(track, tolerance)
+        entry = match["entry"]
+        return {
+            "index": index,
+            "status": match["status"],
+            "location": entry["location"] if entry else None,
+            "path": entry["path"] if entry else None,
+            "title": entry["title"] if entry else None,
+            "artist": entry["artist"] if entry else None,
+            "online": entry["online"] if entry else None,
+            "confidence": match["confidence"],
+            "reasons": match["reasons"],
+        }
 
     def r_jobs(self, **_):
         return {"jobs": [self.engine.public_job(job) for job in self.db.jobs()],
@@ -412,12 +426,19 @@ class Service:
         return self.engine.public_job(job, include_tracks=True)
 
     def r_job_action(self, params, body, **_):
+        job_id, action = int(params["id"]), body.get("action")
         try:
-            self.main.call(self.engine.action, int(params["id"]), body.get("action"), timeout=30)
+            self.main.call(self.engine.action, job_id, action, timeout=30)
         except KeyError as error:
             raise ApiError(404, "Job not found") from error
-        job = self.db.get_job(int(params["id"]))
-        return self.engine.public_job(job) if job else {"deleted": True}
+        job = self.db.get_job(job_id)
+        if not job:
+            return {"deleted": True}
+        result = self.engine.public_job(job)
+        if action == "cancel":
+            # The confirmation the app waits for: nothing of the job is searching or transferring any more
+            result["cancel"] = self.engine.cancel_report(job_id)
+        return result
 
     def r_job_track_action(self, params, body, **_):
         try:
@@ -445,7 +466,9 @@ class Service:
         """The user's "Download". 409 (and nothing downloaded) if the free-space reserve would be broken
         or the playlist import is incomplete and not explicitly accepted."""
         try:
-            self.main.call(self.engine.confirm, int(params["id"]), bool((body or {}).get("accept_incomplete")),
+            job_id = int(params["id"])
+            arrived = self.engine.arrived_since_analysis(job_id)      # library checks here, not on the main thread
+            self.main.call(self.engine.confirm, job_id, bool((body or {}).get("accept_incomplete")), arrived,
                            timeout=30)
         except KeyError as error:
             raise ApiError(404, "Job not found") from error

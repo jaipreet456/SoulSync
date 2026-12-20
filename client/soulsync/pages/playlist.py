@@ -66,6 +66,7 @@ class PlaylistPage(Page):
     def __init__(self, window):
         super().__init__(window)
         self.playlist = None
+        self._library_check = None   # the playlist whose library check is running
         self.selected_job = None
         self._jobs_loading = False
         self._job_loading = False
@@ -257,11 +258,16 @@ class PlaylistPage(Page):
 
     def _check_library(self):
         playlist = self.playlist
+        if playlist is None or self._library_check is playlist:
+            return                 # already being checked (e.g. a reconnect while the check runs)
+        self._library_check = playlist
         payload = [{"title": t["title"], "artists": t["artists"], "album": t.get("album"),
                     "duration_ms": t.get("duration_ms"), "isrc": t.get("isrc"),
                     "track_number": t.get("track_number")} for t in playlist["tracks"]]
 
         def done(result):
+            if self._library_check is playlist:
+                self._library_check = None
             if self.playlist is not playlist:
                 return
             for item in result.get("results") or []:
@@ -277,10 +283,14 @@ class PlaylistPage(Page):
             self._update_counts()
 
         def failed(error):
+            if self._library_check is playlist:
+                self._library_check = None
+            if self.playlist is not playlist:
+                return
             for track in playlist["tracks"]:
                 track["match"] = "unknown"
                 self.tracks_table.update_row(track["position"], track)
-            self.toast(f"Could not check your library: {error}")
+            self.toast(f"Could not check your library. {self.window.describe_error(error)}")
             self._update_counts()
 
         self.call(lambda api: api.library_match(payload), done, failed)
@@ -690,6 +700,9 @@ class PlaylistPage(Page):
             self._refresh_jobs()
             self._refresh_job()
 
+        if action == "cancel":
+            self.window.cancel_job(job_id, done)      # reported only once the server confirms it
+            return
         self.call(lambda api: api.job_action(job_id, action), done)
 
     # ----- Lifecycle ----- #

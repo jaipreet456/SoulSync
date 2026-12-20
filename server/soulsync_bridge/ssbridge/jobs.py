@@ -29,6 +29,7 @@ or a manual download) is not started twice; it is checked against the library
 again once the other copy has arrived.
 """
 
+import json
 import time
 
 from . import audio
@@ -41,6 +42,11 @@ IN_FLIGHT = {"searching", "ready", "downloading"}
 ANALYZING, REVIEW = "analyzing", "review"
 PRE_DOWNLOAD = {ANALYZING, REVIEW}
 UNANALYZED = {"new", "missing", "searching"}
+# Several searches in a row that receive nothing at all (not even filtered results) mean Soulseek isn't
+# delivering results (see docs/TROUBLESHOOTING.md), not that the songs are unavailable.
+EMPTY_STREAK = 3
+EMPTY_PAUSES_S = (60, 120, 300, 600)
+MATCH_BUDGET_S = 0.05  # library checks per engine tick (Nicotine+'s main thread); the rest wait for the next tick
 TIER_KEEP = 2        # best candidates kept per quality level beyond max_candidates (quality ceiling)
 TRACK_META = ("apple_id", "isrc", "artwork", "track_number", "disc_number", "explicit", "position", "duplicate_of",
               "duplicate_kind")
@@ -104,6 +110,15 @@ def _candidate_view(cand, index, duration_ms, ceiling):
             "size": size, "exact": exact, "allowed": audio.within_ceiling(quality, ceiling)}
 
 
+def _identity(row):
+    """track_identity() of a light row from ``db.job_track_states``."""
+    try:
+        artists = json.loads(row.get("artists_json") or "[]")
+    except ValueError:
+        artists = []
+    return track_identity(row["title"], artists if isinstance(artists, list) else [])
+
+
 def track_queries(track):
     artists = track.get("artists") or []
     primary = artists[0] if artists else ""
@@ -129,6 +144,10 @@ class PlaylistEngine:
         self._get_settings = get_settings
         self._last_auto_search = 0.0
         self.message = None
+        self._empty = []              # (track id, query index) of consecutive searches that received nothing
+        self._empty_pauses = 0
+        self._empty_pause_until = 0.0
+        self._empty_retried = set()   # tracks given a second search after an empty streak (searched last)
 
     # Job management (any thread; DB is thread-safe) #
 
@@ -225,16 +244,25 @@ class PlaylistEngine:
             self.db.update("jobs", job_id, {"status": "paused"})
         elif action == "resume" and job["status"] in ("paused", "completed"):
             self.db.update("jobs", job_id, {"status": "running"})
-        elif action == "cancel" and job["status"] not in ("cancelled",):
+        elif action == "cancel":
+            # Idempotent: cancelling again (e.g. the app retrying after a lost reply) re-checks that nothing of
+            # the job is still searching or transferring, and succeeds.
             for track in self.db.job_tracks(job_id):
-                if track["state"] in TERMINAL:
-                    continue
-                if track["state"] == "searching" and track.get("search_token"):
+                if track.get("search_token"):
                     self.searches.stop_main_thread(track["search_token"])
+                if track["state"] in TERMINAL:
+                    if track.get("search_token"):
+                        self.db.update("job_tracks", track["id"], {"search_token": None})
+                    continue
                 if track["state"] == "downloading" and track.get("download_id"):
                     self.downloads.cancel(track["download_id"])
-                self.db.update("job_tracks", track["id"], {"state": "cancelled", "detail": "Job cancelled"})
-            self.db.update("jobs", job_id, {"status": "cancelled"})
+                self.db.update("job_tracks", track["id"], {"state": "cancelled", "detail": "Job cancelled",
+                                                           "search_token": None})
+            for record in self._active_downloads(job_id):
+                self.downloads.cancel(record["id"])
+            if job["status"] != "cancelled":
+                self.db.update("jobs", job_id, {"status": "cancelled"})
+                log("Playlist job %s cancelled", job_id)
         elif action == "retry_failed":
             for track in self.db.job_tracks(job_id):
                 if track["state"] in ("failed", "not_found", "cancelled"):
@@ -253,6 +281,23 @@ class PlaylistEngine:
         else:
             raise ValueError(f"Action '{action}' not possible for a {job['status']} job")
         return True
+
+    def _active_downloads(self, job_id):
+        return [record for record in self.db.downloads(statuses=sorted(dl.ACTIVE), limit=100000)
+                if record.get("job_id") == job_id]
+
+    def cancel_report(self, job_id):
+        """What is still active for a job: the server's confirmation that a cancel is complete."""
+        job = self.db.get_job(job_id)
+        if job is None:
+            raise KeyError("No such job")
+        tracks = self.db.job_tracks(job_id)
+        searching = sum(1 for track in tracks if track["state"] == "searching" or track.get("search_token"))
+        unfinished = sum(1 for track in tracks if track["state"] not in TERMINAL)
+        downloads = len(self._active_downloads(job_id))
+        return {"status": job["status"], "searching": searching, "downloading": downloads,
+                "unfinished_tracks": unfinished,
+                "complete": job["status"] == "cancelled" and not (searching or downloads or unfinished)}
 
     def track_action(self, job_id, track_id, action, candidate=None):
         """The user's decision on one track.
@@ -348,7 +393,19 @@ class PlaylistEngine:
             values["state"] = state
         self.db.update("job_tracks", track["id"], values)
 
-    def confirm(self, job_id, accept_incomplete=False):
+    def arrived_since_analysis(self, job_id):
+        """Ids of tracks to download that are now in the library (e.g. via another playlist).
+
+        Read-only and safe on any thread: the API runs it before ``confirm()`` so
+        that Nicotine+'s main thread doesn't spend time on library checks.
+        """
+        settings = self._get_settings()
+        return {row["id"] for row in self.db.job_track_states(job_id) if row["state"] == "ready"
+                for track in [self.db.get_track(row["id"])]
+                if not (track.get("meta") or {}).get("force")
+                and self.library.match(self._wanted(track), settings["duration_tolerance_s"])["status"] != "missing"}
+
+    def confirm(self, job_id, accept_incomplete=False, arrived=None):
         """The user's "Download": re-check library and space, then let the job download.
 
         Raises ValueError (nothing changes except tracks that arrived in the
@@ -367,11 +424,14 @@ class PlaylistEngine:
             raise ValueError(incomplete_message(report) + " Retrieve the missing tracks first, or confirm that you "
                              "want to download from the incomplete playlist.")
         settings = self._get_settings()
+        if arrived is None:
+            arrived = self.arrived_since_analysis(job_id)
         for track in self.db.job_tracks(job_id):
             if track["state"] != "ready":
                 continue
-            if not (track.get("meta") or {}).get("force"):
-                # Arrived in the library since the analysis (e.g. via another playlist)?
+            if track["id"] in arrived and not (track.get("meta") or {}).get("force"):
+                # Arrived in the library since the analysis (e.g. via another playlist)?  Checked again here, so
+                # a track is only taken out of the downloads while it really is in the library.
                 if self.library.match(self._wanted(track), settings["duration_tolerance_s"])["status"] != "missing":
                     self._match(track, settings)
                     continue
@@ -403,48 +463,62 @@ class PlaylistEngine:
                 self.library.scan_async()
             self.message = "Waiting for library index"
             return
-        self.message = None
+        self.message = self._empty_message()
 
         settings = self._get_settings()
-        all_tracks = {job["id"]: self.db.job_tracks(job["id"]) for job in running}
-        downloading = sum(1 for tracks in all_tracks.values() for track in tracks if track["state"] == "downloading")
-        searching = sum(1 for tracks in all_tracks.values() for track in tracks if track["state"] == "searching")
+        # Light rows only (states): loading every track's candidates each second would keep Nicotine+'s main
+        # thread busy during a long analysis.  Full rows are read for the few tracks that need work.
+        all_states = {job["id"]: self.db.job_track_states(job["id"]) for job in running}
+        downloading = sum(1 for rows in all_states.values() for row in rows if row["state"] == "downloading")
+        searching = sum(1 for rows in all_states.values() for row in rows if row["state"] == "searching")
 
+        match_until = time.monotonic() + MATCH_BUDGET_S
         for job in running:
-            tracks = all_tracks[job["id"]]
-            for track in tracks:
-                state = track["state"]
+            for row in all_states[job["id"]]:
+                state = row["state"]
                 if state == "new":
-                    guard(self._match, "match track")(track, settings)
+                    # In small batches, so Nicotine+ stays responsive while a long playlist is checked
+                    if time.monotonic() < match_until:
+                        guard(self._match, "match track")(self.db.get_track(row["id"]), settings)
                 elif state == "searching":
-                    if guard(self._check_search, "check search")(track, settings):
+                    if guard(self._check_search, "check search")(self.db.get_track(row["id"]), settings):
                         searching -= 1
                 elif state == "downloading":
-                    if guard(self._check_download, "check download")(track, settings):
+                    if guard(self._check_download, "check download")(self.db.get_track(row["id"]), settings):
                         downloading -= 1
 
+            # States after the work above.  Starting a download or search below only moves a track between
+            # unfinished states, so these stay valid for the completion check.
+            rows = self.db.job_track_states(job["id"])
+
             # A job that is being analysed never downloads: it waits for the user's confirmation
-            for track in self.db.job_tracks(job["id"]) if job["status"] == "running" else ():
-                if track["state"] == "ready" and downloading < settings["max_parallel_downloads"]:
-                    if guard(self._start_download, "start download")(track, settings):
+            for row in rows if job["status"] == "running" else ():
+                if row["state"] == "ready" and downloading < settings["max_parallel_downloads"]:
+                    if guard(self._start_download, "start download")(self.db.get_track(row["id"]), settings):
                         downloading += 1
 
             now = time.time()
-            if searching == 0 and now - self._last_auto_search >= settings["search_interval_s"]:
+            if searching == 0 and now - self._last_auto_search >= settings["search_interval_s"] \
+                    and now >= self._empty_pause_until:
                 busy = self._in_flight()
-                pending = next((t for t in self.db.job_tracks(job["id"]) if t["state"] == "missing"
-                                and track_identity(t["title"], t["artists"]) not in busy), None)
-                if pending is not None and guard(self._start_search, "start search")(pending):
+                # After an empty streak, try other songs first: a result for any of them shows Soulseek works
+                retried = self._empty_retried
+                pending = next((row for row in rows if row["state"] == "missing" and row["id"] not in retried
+                                and _identity(row) not in busy), None) or \
+                    next((row for row in rows if row["state"] == "missing" and row["id"] in retried
+                          and _identity(row) not in busy), None)
+                if pending is not None and guard(self._start_search, "start search")(self.db.get_track(pending["id"])):
                     searching += 1
                     self._last_auto_search = now
 
+            states = [row["state"] for row in rows]
             if job["status"] == ANALYZING:
-                if not any(track["state"] in UNANALYZED for track in self.db.job_tracks(job["id"])):
+                if not any(state in UNANALYZED for state in states):
                     meta = dict(job.get("meta") or {})
                     meta["analysis_finished"] = time.time()
                     self.db.update("jobs", job["id"], {"status": REVIEW, "meta": meta})
                     log("Playlist job %s analysed; waiting for confirmation", job["id"], to_nicotine=True)
-            elif all(track["state"] in TERMINAL for track in self.db.job_tracks(job["id"])):
+            elif all(state in TERMINAL for state in states):
                 self.db.update("jobs", job["id"], {"status": "completed"})
                 log("Playlist job %s completed", job["id"], to_nicotine=True)
 
@@ -464,9 +538,9 @@ class PlaylistEngine:
                 states = {"searching"}      # a track waiting for review doesn't hold up other playlists
             else:
                 continue
-            for track in self.db.job_tracks(job["id"]):
-                if track["state"] in states:
-                    busy.add(track_identity(track["title"], track["artists"]))
+            for row in self.db.job_track_states(job["id"]):
+                if row["state"] in states:
+                    busy.add(_identity(row))
         for record in list(getattr(self.downloads, "active", {}).values()):
             meta = record.get("meta") or {}
             if record.get("origin") == "manual" and meta.get("title"):
@@ -530,6 +604,8 @@ class PlaylistEngine:
 
         pool = self._rank(track, session.results, settings)
         self.searches.stop_main_thread(token)
+        if self._empty_search(track, session):
+            return True
         queries = track_queries(self._wanted(track))
         next_query = (track.get("query_index") or 0) + 1
         job = self.db.get_job(track["job_id"]) or {}
@@ -553,10 +629,68 @@ class PlaylistEngine:
                 "state": "missing", "query_index": next_query, "search_token": None,
                 "detail": f"No suitable results ({len(session.results)} total); trying another search"})
         else:
+            again = " (also on a second search)" if (track.get("meta") or {}).get("empty_retry") else ""
             self.db.update("job_tracks", track["id"], {
                 "state": "not_found", "search_token": None,
-                "detail": f"No suitable results ({len(session.results)} total)"})
+                "detail": f"No suitable results ({len(session.results)} total){again}"})
         return True
+
+    def _empty_search(self, track, session):
+        """Track runs of searches that received nothing at all.
+
+        Returns True when this search's track was put back to be searched again
+        (a long empty run means Soulseek isn't delivering results).  Each track
+        gets that second chance once, so an analysis always finishes.
+        """
+        received = len(session.results) + sum(session.dropped.values())
+        if received:
+            if self._empty_pauses:
+                log("Soulseek search results are arriving again; searching resumed", to_nicotine=True)
+                self.message = None
+            self._empty, self._empty_pauses, self._empty_pause_until = [], 0, 0.0
+            return False
+        self._empty.append((track["id"], track.get("query_index") or 0))
+        if len(self._empty) < EMPTY_STREAK:
+            return False
+
+        again = []
+        for track_id, query_index in self._empty:
+            row = self.db.get_track(track_id)
+            if row is None or track_id in self._empty_retried or (row.get("meta") or {}).get("empty_retry"):
+                continue
+            if row["state"] not in ("searching", "missing", "not_found"):
+                continue           # the user decided meanwhile
+            job = self.db.get_job(row["job_id"]) or {}
+            if job.get("status") not in ("running", ANALYZING):
+                continue           # cancelled, paused or finished jobs are never changed
+            meta = dict(row.get("meta") or {})
+            meta["empty_retry"] = time.time()
+            self.db.update("job_tracks", track_id, {
+                "state": "missing", "query_index": query_index, "search_token": None, "meta": meta,
+                "detail": "Soulseek returned no results at all for several searches in a row; searching again "
+                          "later"})
+            self._empty_retried.add(track_id)
+            again.append(track_id)
+        if again:
+            pause = EMPTY_PAUSES_S[min(self._empty_pauses, len(EMPTY_PAUSES_S) - 1)]
+            self._empty_pauses += 1
+            self._empty_pause_until = time.time() + pause
+            log("The last %d searches received no results at all; Soulseek may not be delivering search results. "
+                "Searching paused for %d s; %d song(s) will be searched again", len(self._empty), pause,
+                len(again), to_nicotine=True)
+        self.message = self._empty_message()
+        return track["id"] in again
+
+    def _empty_message(self):
+        if len(self._empty) < EMPTY_STREAK or not self._empty_pauses:
+            return None
+        text = (f"The last {len(self._empty)} Soulseek searches returned no results at all, so Soulseek may not "
+                "be delivering search results right now. Songs searched meanwhile get a second search instead "
+                "of being marked as not found.")
+        wait = self._empty_pause_until - time.time()
+        if wait > 0:
+            return f"{text} Searching paused; next try in about {max(1, round(wait / 60))} min."
+        return f"{text} Checking whether results arrive again…"
 
     def _rank(self, track, results, settings):
         wanted = self._wanted(track)

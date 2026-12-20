@@ -9,12 +9,36 @@ import urllib.request
 API_VERSION = 4
 
 
-class ApiError(Exception):
+# Bridge actions run on Nicotine+'s main thread and give up after 30 s there; the app waits a little longer, so
+# a slow action is reported by the server (503) instead of the app giving up while the server still works on it.
+ACTION_TIMEOUT = 45
+MATCH_BATCH = 200          # tracks per library check request
 
-    def __init__(self, status, message):
+
+class ApiError(Exception):
+    """A failed request.
+
+    ``kind`` tells what went wrong, so the app can react differently:
+
+    * ``"http"``: the server answered with an error (``status`` is the HTTP code);
+    * ``"timeout"``: no answer within the time limit.  The connection may be
+      fine and the server may still finish the request;
+    * ``"connection"``: the connection broke or could not be opened.
+    """
+
+    def __init__(self, status, message, kind=None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.kind = kind or ("http" if status else "connection")
+
+    @property
+    def is_timeout(self):
+        return self.kind == "timeout"
+
+    @property
+    def is_connection(self):
+        return self.kind == "connection"
 
     def __str__(self):
         return self.message
@@ -40,8 +64,9 @@ class BridgeApi:
             request.add_header("Content-Type", "application/json")
         if auth and self.token:
             request.add_header("Authorization", f"Bearer {self.token}")
+        limit = timeout or self.timeout
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=limit) as response:
                 payload = response.read()
                 return json.loads(payload) if payload else {}
         except urllib.error.HTTPError as error:
@@ -49,11 +74,16 @@ class BridgeApi:
                 message = json.loads(error.read()).get("error") or error.reason
             except ValueError:
                 message = str(error.reason)
-            raise ApiError(error.code, message) from None
+            raise ApiError(error.code, message, "http") from None
         except urllib.error.URLError as error:
-            raise ApiError(0, f"Cannot reach SoulSync Bridge: {error.reason}") from None
-        except (TimeoutError, OSError) as error:
-            raise ApiError(0, f"Connection problem: {error}") from None
+            if isinstance(error.reason, TimeoutError):
+                raise _timeout(limit) from None
+            raise ApiError(0, f"Cannot reach SoulSync Bridge: {error.reason}", "connection") from None
+        except TimeoutError:
+            raise _timeout(limit) from None
+        except OSError as error:
+            raise ApiError(0, f"The connection to the server was interrupted before it answered ({error})",
+                           "connection") from None
 
     def get(self, path, **query):
         return self.request("GET", path, query=query or None)
@@ -69,8 +99,8 @@ class BridgeApi:
 
     # Endpoints #
 
-    def ping(self):
-        return self.request("GET", "/api/ping", auth=False, timeout=5)
+    def ping(self, timeout=5):
+        return self.request("GET", "/api/ping", auth=False, timeout=timeout)
 
     def status(self):
         return self.get("/api/status")
@@ -94,10 +124,11 @@ class BridgeApi:
         return self.get("/api/downloads", status=",".join(statuses) if statuses else None, limit=limit)
 
     def create_downloads(self, items):
-        return self.post("/api/downloads", {"items": items})
+        return self.request("POST", "/api/downloads", body={"items": items}, timeout=ACTION_TIMEOUT)
 
     def download_action(self, action, ids):
-        return self.post("/api/downloads/action", {"action": action, "ids": list(ids)})
+        return self.request("POST", "/api/downloads/action", body={"action": action, "ids": list(ids)},
+                            timeout=ACTION_TIMEOUT)
 
     def nicotine_downloads(self):
         return self.get("/api/nicotine/downloads")
@@ -120,8 +151,17 @@ class BridgeApi:
     def library_rescan(self, root=None, accept=False):
         return self.post("/api/library/rescan", {"root": root, "accept": bool(accept)})
 
-    def library_match(self, tracks):
-        return self.post("/api/library/match", {"tracks": tracks})
+    def library_match(self, tracks, batch=MATCH_BATCH, timeout=60):
+        """Which tracks are already in the library?  Sent in batches, so even a very long playlist never
+        becomes one long request; ``index`` in the results refers to *tracks*."""
+        results, state = [], None
+        for start in range(0, len(tracks), batch):
+            answer = self.request("POST", "/api/library/match", body={"tracks": tracks[start:start + batch]},
+                                  timeout=timeout)
+            for item in answer.get("results") or []:
+                results.append(dict(item, index=item["index"] + start))
+            state = answer.get("library_state")
+        return {"results": results, "library_state": state}
 
     def jobs(self):
         return self.get("/api/jobs")
@@ -135,23 +175,25 @@ class BridgeApi:
         return self.get(f"/api/jobs/{job_id}")
 
     def job_action(self, job_id, action):
-        return self.post(f"/api/jobs/{job_id}/action", {"action": action})
+        return self.request("POST", f"/api/jobs/{job_id}/action", body={"action": action}, timeout=ACTION_TIMEOUT)
 
     def job_track_action(self, job_id, track_id, action, candidate=None):
         body = {"action": action}
         if candidate is not None:
             body["candidate"] = candidate
-        return self.post(f"/api/jobs/{job_id}/tracks/{track_id}/action", body)
+        return self.request("POST", f"/api/jobs/{job_id}/tracks/{track_id}/action", body=body,
+                            timeout=ACTION_TIMEOUT)
 
     def job_review(self, job_id):
         return self.get(f"/api/jobs/{job_id}/review")
 
     def job_quality(self, job_id, ceiling):
-        return self.post(f"/api/jobs/{job_id}/quality", {"ceiling": ceiling})
+        return self.request("POST", f"/api/jobs/{job_id}/quality", body={"ceiling": ceiling}, timeout=ACTION_TIMEOUT)
 
     def job_confirm(self, job_id, accept_incomplete=False):
         """*accept_incomplete*: the user explicitly accepted downloading from an incompletely imported playlist."""
-        return self.post(f"/api/jobs/{job_id}/confirm", {"accept_incomplete": bool(accept_incomplete)})
+        return self.request("POST", f"/api/jobs/{job_id}/confirm", body={"accept_incomplete": bool(accept_incomplete)},
+                            timeout=ACTION_TIMEOUT)
 
     def job_add_tracks(self, job_id, tracks, import_report=None):
         return self.request("POST", f"/api/jobs/{job_id}/tracks", body={"tracks": tracks, "import": import_report},
@@ -165,3 +207,8 @@ class BridgeApi:
 
     def reload_bridge(self):
         return self.post("/api/admin/reload")
+
+
+def _timeout(seconds):
+    return ApiError(0, f"The server didn't answer within {seconds:g} s. It may still be working on the request.",
+                    "timeout")

@@ -115,6 +115,98 @@ def similarity(text_a, text_b):
     return max(jaccard, sequence)
 
 
+class TitleIndex:
+    """Finds the normalised titles that *can* be similar to a wanted one, without comparing with all of them.
+
+    ``candidates(key, threshold)`` returns the positions of every stored key whose
+    ``similarity()`` to *key* could reach *threshold*: a superset, never missing
+    one.  The caller still computes ``similarity()`` for each candidate, so the
+    final decision is exactly the same as comparing with every title; only
+    titles that provably cannot reach the threshold are skipped.
+
+    Why nothing is missed (``similarity`` is the larger of two scores):
+
+    * Word overlap (Jaccard) ``c / (|A| + |B| - c)`` with ``c`` shared distinct
+      words: it is 0 unless the titles share a word, so every title it could
+      accept is found through the word index, where ``c`` is counted exactly.
+    * ``difflib`` ratio ``2M / T`` (``M`` matched characters, ``T`` both
+      lengths together): ``M <= min(la, lb)`` bounds the lengths.  The matched
+      characters come in ``k`` blocks; neighbouring blocks are separated by at
+      least one unmatched character, so ``k <= (T - 2M) + 1``.  A block of
+      length ``L`` holds ``L - 1`` character pairs (bigrams) that both titles
+      contain, so they share at least ``M - k >= 3M - T - 1`` bigram
+      occurrences, which for ``2M / T >= t`` is at least ``(1.5t - 1) T - 1``.
+      Titles below that many shared bigrams cannot reach the threshold.
+      Where that bound is not above zero (short titles, low thresholds), every
+      title of a possible length is a candidate.
+    """
+
+    _EPSILON = 1e-9
+
+    def __init__(self, keys):
+        self.keys = list(keys)
+        self._lengths = [len(key) for key in self.keys]
+        self._word_counts = []
+        self._words = {}
+        self._grams = {}
+        self._by_length = {}
+        for position, key in enumerate(self.keys):
+            if key:
+                self._by_length.setdefault(len(key), []).append(position)
+            words = set(key.split())
+            self._word_counts.append(len(words))
+            for word in words:
+                self._words.setdefault(word, []).append(position)
+            for gram, count in self._bigrams(key).items():
+                self._grams.setdefault(gram, []).append((position, count))
+
+    @staticmethod
+    def _bigrams(key):
+        counts = {}
+        for start in range(len(key) - 1):
+            gram = key[start:start + 2]
+            counts[gram] = counts.get(gram, 0) + 1
+        return counts
+
+    def __len__(self):
+        return len(self.keys)
+
+    def candidates(self, key, threshold):
+        if not key:
+            return []
+        length = len(key)
+        per_length = 1.5 * threshold - 1
+        found = set()
+        epsilon = self._EPSILON
+        words = set(key.split())
+        shared_words = {}
+        for word in words:
+            for position in self._words.get(word, ()):
+                shared_words[position] = shared_words.get(position, 0) + 1
+        for position, shared in shared_words.items():
+            if shared / (len(words) + self._word_counts[position] - shared) >= threshold - epsilon:
+                found.add(position)
+
+        for other, positions in self._by_length.items():
+            # Lengths where the bigram bound is not above zero: a title sharing no bigram could still qualify
+            total = length + other
+            if 2 * min(length, other) >= threshold * total - epsilon and per_length * total - 1 <= epsilon:
+                found.update(positions)
+
+        shared_grams = {}
+        for gram, wanted in self._bigrams(key).items():
+            for position, count in self._grams.get(gram, ()):
+                shared_grams[position] = shared_grams.get(position, 0) + (wanted if wanted < count else count)
+        lengths = self._lengths
+        for position, shared in shared_grams.items():
+            other = lengths[position]
+            total = length + other
+            if 2 * min(length, other) >= threshold * total - epsilon and \
+                    shared >= per_length * total - 1 - epsilon:
+                found.add(position)
+        return sorted(found)
+
+
 def token_coverage(needle, haystack_tokens):
     """Fraction of tokens of *needle* present in *haystack_tokens* (a set)."""
     wanted = [word for word in tokens(needle) if word]

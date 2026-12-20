@@ -34,6 +34,7 @@ except Exception:  # pylint: disable=broad-except
 ROLE_LIBRARY = "library"
 ROLE_DESTINATION = "destination"
 MISSING_PURGE_S = 30 * 86400
+FUZZY_TITLE = 0.88           # titles at least this similar are compared when no title matches exactly
 SUSPECT_MIN_PREVIOUS = 10
 
 
@@ -124,6 +125,7 @@ class LibraryIndex:
         self.entries = []            # present tracks (dicts), all drives
         self._by_key = {}            # normalised base title -> [entry]
         self._by_isrc = {}           # ISRC -> [entry]
+        self._titles = textmatch.TitleIndex([])   # fuzzy title lookup, same order as entries
         self._roots = {}             # root id -> row
         self.state = "idle"          # idle | scanning | ready | error
         self.last_scan = None
@@ -572,8 +574,10 @@ class LibraryIndex:
                 by_key.setdefault(entry["key"], []).append(entry)
             if entry["isrc"]:
                 by_isrc.setdefault(entry["isrc"], []).append(entry)
+        titles = textmatch.TitleIndex(entry["key"] for entry in entries)
         with self._lock:
-            self.entries, self._by_key, self._by_isrc = entries, by_key, by_isrc
+            # Replaced as a whole: a match() running meanwhile keeps using the previous, consistent view
+            self.entries, self._by_key, self._by_isrc, self._titles = entries, by_key, by_isrc, titles
 
     @staticmethod
     def public(entry):
@@ -612,13 +616,14 @@ class LibraryIndex:
         wanted_album = textmatch.norm(textmatch.clean_album(track.get("album") or ""))
         wanted_number = _number(track.get("track_number"))
 
-        with self._lock:
-            candidates = list(self._by_key.get(key, []))
-            if isrc:
-                ids = {entry["id"] for entry in candidates}
-                candidates.extend(entry for entry in self._by_isrc.get(isrc, []) if entry["id"] not in ids)
-            if not candidates and key and not fast:
-                candidates = [entry for entry in self.entries if textmatch.similarity(base, entry["base"]) >= 0.88]
+        with self._lock:     # only to take a consistent view; matching itself runs without the lock
+            entries, by_key, by_isrc, titles = self.entries, self._by_key, self._by_isrc, self._titles
+        candidates = list(by_key.get(key, []))
+        if isrc:
+            ids = {entry["id"] for entry in candidates}
+            candidates.extend(entry for entry in by_isrc.get(isrc, []) if entry["id"] not in ids)
+        if not candidates and key and not fast:
+            candidates = self._fuzzy_candidates((entries, titles), base, key)
 
         best = {EXISTING: (None, 0.0, []), POSSIBLE: (None, 0.0, [])}
         for entry in candidates:
@@ -685,6 +690,17 @@ class LibraryIndex:
                 return {"status": verdict, "entry": entry, "confidence": round(min(1.0, score / 1.5), 2),
                         "reasons": reasons}
         return {"status": MISSING, "entry": None, "confidence": 0.0, "reasons": []}
+
+    @staticmethod
+    def _fuzzy_candidates(view, base, key):
+        """Library tracks whose title is at least FUZZY_TITLE similar to *base*, in index order.
+
+        Exactly the tracks a comparison with every title would find (see
+        ``textmatch.TitleIndex``), but only the few that can qualify are compared.
+        """
+        entries, titles = view
+        return [entries[position] for position in titles.candidates(key, FUZZY_TITLE)
+                if textmatch.similarity(base, entries[position]["base"]) >= FUZZY_TITLE]
 
     # Browsing #
 

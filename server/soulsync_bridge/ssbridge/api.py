@@ -8,12 +8,14 @@ import hmac
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from .util import log, log_exception
 
 MAX_BODY = 8 * 1024 * 1024
+SLOW_REQUEST_S = 5.0          # requests taking longer are logged (one line)
 API_VERSION = 4
 
 
@@ -115,6 +117,21 @@ class ApiServer:
                     raise ApiError(400, "Invalid JSON") from error
 
             def _handle(self, method):
+                started = time.monotonic()
+                try:
+                    self._dispatch(method)
+                except (BrokenPipeError, ConnectionResetError):
+                    # The app stopped waiting (its time limit, or the connection dropped).  Whatever the request
+                    # changed has been done; only the reply is lost.  Not an error of the bridge.
+                    self.close_connection = True
+                    log("API %s %s: the app was no longer waiting for the reply (after %.1f s)",
+                        method, urlparse(self.path).path, time.monotonic() - started)
+                    return
+                elapsed = time.monotonic() - started
+                if elapsed >= SLOW_REQUEST_S:
+                    log("API %s %s took %.1f s", method, urlparse(self.path).path, elapsed)
+
+            def _dispatch(self, method):
                 try:
                     parsed = urlparse(self.path)
                     handler, params, auth = router.resolve(method, parsed.path)
@@ -130,8 +147,10 @@ class ApiServer:
                     self._send(400, {"error": str(error).strip("'\"")})
                 except TimeoutError as error:
                     self._send(503, {"error": str(error)})
+                except (BrokenPipeError, ConnectionResetError):
+                    raise
                 except Exception as error:  # pylint: disable=broad-except
-                    log_exception(f"API {method} {self.path}")
+                    log_exception(f"API {method} {urlparse(self.path).path}")
                     self._send(500, {"error": f"Internal error: {error}"})
 
             def do_GET(self):  # pylint: disable=invalid-name
