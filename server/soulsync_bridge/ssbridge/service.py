@@ -203,6 +203,8 @@ class Service:
         r("GET", r"/api/jobs/(?P<id>\d+)/review", self.r_job_review)
         r("POST", r"/api/jobs/(?P<id>\d+)/quality", self.r_job_quality)
         r("POST", r"/api/jobs/(?P<id>\d+)/confirm", self.r_job_confirm)
+        r("POST", r"/api/jobs/(?P<id>\d+)/tracks", self.r_job_add_tracks)
+        r("GET", r"/api/jobs/(?P<id>\d+)/tracks/(?P<track>\d+)/candidates", self.r_job_track_candidates)
         r("GET", "/api/logs", self.r_logs)
         r("POST", "/api/admin/reload", self.r_reload)
         return router
@@ -439,10 +441,12 @@ class Service:
             raise ApiError(404, "Job not found") from error
         return self.engine.plan(int(params["id"]))
 
-    def r_job_confirm(self, params, **_):
-        """The user's "Download". 409 (and nothing downloaded) if the free-space reserve would be broken."""
+    def r_job_confirm(self, params, body=None, **_):
+        """The user's "Download". 409 (and nothing downloaded) if the free-space reserve would be broken
+        or the playlist import is incomplete and not explicitly accepted."""
         try:
-            self.main.call(self.engine.confirm, int(params["id"]), timeout=30)
+            self.main.call(self.engine.confirm, int(params["id"]), bool((body or {}).get("accept_incomplete")),
+                           timeout=30)
         except KeyError as error:
             raise ApiError(404, "Job not found") from error
         except ValueError as error:
@@ -470,3 +474,18 @@ class Service:
 
         threading.Timer(0.5, lambda: self.events.invoke_main_thread(guard(do_reload, "plugin reload"))).start()
         return {"reloading": True}
+
+    def r_job_add_tracks(self, params, body, **_):
+        """The rest of an incomplete playlist, retrieved later: added to the job under review."""
+        try:
+            added = self.main.call(self.engine.add_tracks, int(params["id"]), body.get("tracks") or [],
+                                   body.get("import"), timeout=30)
+        except KeyError as error:
+            raise ApiError(404, "Job not found") from error
+        return {"added": added, "plan": self.engine.plan(int(params["id"]))}
+
+    def r_job_track_candidates(self, params, **_):
+        try:
+            return self.engine.track_candidates(int(params["id"]), int(params["track"]))
+        except KeyError as error:
+            raise ApiError(404, "Track not found") from error

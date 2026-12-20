@@ -1,12 +1,14 @@
 """Settings: client connection + server-side (bridge) preferences."""
 
+import time
+
 from gi.repository import Adw, Gtk
 
-from .. import secretstore
+from .. import applemusic, secretstore
 from ..connection import TOKEN_SECRET
 from ..widgets import run_async
 from .base import Page
-from .playlist import APPLE_TOKEN_SECRET
+from .review import APPLE_TOKEN_SECRET
 
 SERVER_SPIN = [
     # key, title, subtitle, min, max, step, digits
@@ -137,16 +139,25 @@ class SettingsPage(Page):
         # Apple Music #
         apple = Adw.PreferencesGroup(
             title="Apple Music",
-            description="Public playlists are read from their web page; no account is needed. For very long "
-                        "playlists you can add your own Apple Developer (MusicKit) token.")
+            description="Without a token, playlists are read from Apple's public web page, which lists only the "
+                        "first 300 tracks; SoulSync then marks the import as incomplete. With your own Apple "
+                        "Music developer token (needs an Apple Developer Program membership) every track is "
+                        "imported, with ISRC codes. The token is kept in your keyring, never in a file or on "
+                        "the server. How to create one: docs/APPLE_MUSIC.md.")
         self.storefront_row = Adw.EntryRow(title="Storefront (country code)", text=config.storefront)
-        self.apple_token_row = Adw.PasswordEntryRow(title="Apple Music developer token (optional)")
+        self.apple_status_row = Adw.ActionRow(title="Developer token", subtitle="—")
+        self.apple_remove = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
+        self.apple_remove.connect("clicked", lambda *_: self._remove_apple_token())
+        self.apple_status_row.add_suffix(self.apple_remove)
+        self.apple_token_row = Adw.PasswordEntryRow(title="Paste a new developer token")
         apple.add(self.storefront_row)
+        apple.add(self.apple_status_row)
         apple.add(self.apple_token_row)
         save_apple = Gtk.Button(label="Save", halign=Gtk.Align.START, margin_top=10)
         save_apple.connect("clicked", lambda *_: self._save_apple())
         apple.add(save_apple)
         prefs.add(apple)
+        self._show_apple_token()
 
         # Bridge #
         bridge = Adw.PreferencesGroup(title="SoulSync Bridge")
@@ -199,13 +210,45 @@ class SettingsPage(Page):
 
     def _save_apple(self):
         config = self.window.config
-        config.storefront = self.storefront_row.get_text().strip().lower() or "us"
         token = self.apple_token_row.get_text().strip()
         if token:
+            info = applemusic.token_info(token)
+            if not info["valid_format"]:
+                self.toast("That doesn't look like an Apple Music developer token (an ES256 JWT with key ID and "
+                           "team ID). Nothing was saved.")
+                return
+            if info["expires"] and info["expires"] < time.time():
+                self.toast("That token has already expired. Nothing was saved.")
+                return
             secretstore.store(APPLE_TOKEN_SECRET, token, "SoulSync Apple Music developer token")
             self.apple_token_row.set_text("")
+        config.storefront = self.storefront_row.get_text().strip().lower() or "us"
         config.save()
+        self._show_apple_token()
         self.toast("Apple Music settings saved")
+
+    def _remove_apple_token(self):
+        secretstore.clear(APPLE_TOKEN_SECRET)
+        self._show_apple_token()
+        self.toast("Apple Music developer token removed")
+
+    def _show_apple_token(self):
+        """Whether a token is stored and when it expires — never the token itself."""
+        token = secretstore.lookup(APPLE_TOKEN_SECRET)
+        self.apple_remove.set_visible(bool(token))
+        if not token:
+            self.apple_status_row.set_subtitle("Not set — long playlists are imported only up to 300 tracks")
+            return
+        expires = applemusic.token_info(token)["expires"]
+        if not expires:
+            self.apple_status_row.set_subtitle("Set")
+        elif expires < time.time():
+            self.apple_status_row.set_subtitle(f"Expired on {time.strftime('%Y-%m-%d', time.localtime(expires))} "
+                                               "— create a new one")
+        else:
+            days = int((expires - time.time()) // 86400)
+            self.apple_status_row.set_subtitle(f"Set, valid until {time.strftime('%Y-%m-%d', time.localtime(expires))}"
+                                               + (f" ({days} days left)" if days < 30 else ""))
 
     # Server settings #
 

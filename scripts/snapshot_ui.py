@@ -15,7 +15,7 @@ import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import GLib, Graphene, Gtk  # noqa: E402
+from gi.repository import Gio, GLib, Graphene, Gtk  # noqa: E402
 
 from soulsync import applemusic  # noqa: E402
 from soulsync.app import SoulSyncApp  # noqa: E402
@@ -64,6 +64,8 @@ def main():
     playlist_html = sys.argv[2] if len(sys.argv) > 2 else None
     os.makedirs(out, exist_ok=True)
     app = SoulSyncApp()
+    # A separate instance: never hand the run over to a SoulSync window that is already open
+    app.set_flags(app.get_flags() | Gio.ApplicationFlags.NON_UNIQUE)
     steps = []
 
     def step(delay, func):
@@ -94,14 +96,35 @@ def main():
         for position, (title, artist, album) in enumerate(extra):
             playlist["tracks"].insert(position, {"title": title, "artists": [artist], "artist": artist,
                                                  "album": album, "duration_ms": 12000, "position": position})
+        repeat = dict(playlist["tracks"][1])
+        playlist["tracks"].append(repeat)
         for position, track in enumerate(playlist["tracks"]):
-            track["position"] = position
+            track["position"] = position + 1
+            track.setdefault("apple_id", str(5000 + position))
+        repeat["apple_id"] = playlist["tracks"][1]["apple_id"]
+        applemusic._mark_duplicates(playlist["tracks"])
+        # As if Apple's public page had cut the playlist short (no developer token)
+        tracks = playlist["tracks"]
+        playlist["import"] = applemusic._report(
+            "page", tracks, at_least=len(tracks) + 1, next_offset=len(tracks),
+            note=f"Apple's public page only lists the first {len(tracks)} tracks of this playlist and does not say "
+                 f"how many there are in total. {applemusic.TOKEN_HINT}")
         playlist["artwork"] = None
         page._show_playlist(playlist)
 
     step(0.5, show_playlist)
     step(4, lambda: save_png(win(), f"{out}/04-playlist.png"))
-    step(0.5, lambda: win().pages["playlist"]._start_sync())
+    step(0.5, lambda: win().pages["playlist"]._start_sync())          # incomplete import: asks first
+    step(1.5, lambda: save_png(win(), f"{out}/04b-incomplete-warning.png"))
+
+    def analyze_anyway():
+        page = win().pages["playlist"]
+        dialog = win().get_visible_dialog()
+        if dialog is not None:
+            dialog.force_close()
+        page._create_job(page.playlist)
+
+    step(0.5, analyze_anyway)
     step(5, lambda: save_png(win(), f"{out}/05-review-analyzing.png"))
 
     def select_category(category):
@@ -128,7 +151,14 @@ def main():
     step(0.5, lambda: set_reserve(1000))          # simulate "not enough space" on the dev bridge only
     step(4, lambda: save_png(win(), f"{out}/05d-review-no-space.png"))
     step(0.5, lambda: set_reserve(5))
-    step(4, lambda: win().pages["playlist"].review._do_confirm())
+    step(3, lambda: save_png(win(), f"{out}/05d2-review-incomplete-blocked.png"))
+    step(0.2, lambda: print("CHECK download enabled before accepting:",
+                            win().pages["playlist"].review.download_button.get_sensitive()))
+    step(0.5, lambda: win().pages["playlist"].review.accept_incomplete.set_active(True))
+    step(1, lambda: save_png(win(), f"{out}/05d3-review-incomplete-accepted.png"))
+    step(0.2, lambda: print("CHECK download enabled after accepting:",
+                            win().pages["playlist"].review.download_button.get_sensitive()))
+    step(3, lambda: win().pages["playlist"].review._do_confirm())
     step(6, lambda: save_png(win(), f"{out}/05e-after-confirm.png"))
 
     step(0.5, lambda: win().navigate("library"))

@@ -11,6 +11,7 @@ pytest.importorskip("pynicotine")
 
 from fakes import FakeCore, FakeEvents, search_response  # noqa: E402
 from soulsync.api import API_VERSION, ApiError, BridgeApi  # noqa: E402
+from soulsync.applemusic import track_payload  # noqa: E402
 from ssbridge.service import Service  # noqa: E402
 
 
@@ -73,6 +74,24 @@ def test_client_methods_match_server_routes(bridge):
     with pytest.raises(ApiError) as still_analysing:
         api.job_confirm(review["id"])
     assert still_analysing.value.status == 409
+    assert api.job_track_candidates(review["id"], review_track) == {"track_id": review_track, "chosen": None,
+                                                                    "pool": []}
+    # Import completeness: the app's report is stored; tracks retrieved later are added
+    partial = {"source": "page", "complete": False, "at_least": 301, "retrieved": 1, "message": "Incomplete"}
+    incomplete = api.create_job("Partial", "https://x", [track_payload({"title": "Song", "artists": ["A"],
+                                                                        "apple_id": "1", "position": 1})],
+                                {"import": partial}, review=True)
+    assert api.job_review(incomplete["id"])["import"]["complete"] is False
+    added = api.job_add_tracks(incomplete["id"], [track_payload({"title": "Song", "artists": ["A"], "apple_id": "1",
+                                                                 "position": 1}),
+                                                  track_payload({"title": "Two", "artists": ["B"], "apple_id": "2",
+                                                                 "position": 2})],
+                               dict(partial, complete=True, reported_total=2, retrieved=2))
+    assert added["added"] == 1 and added["plan"]["counts"]["total"] == 2 and added["plan"]["import"]["complete"]
+    with pytest.raises(ApiError) as analysing:
+        api.job_confirm(incomplete["id"], accept_incomplete=True)
+    assert analysing.value.status == 409
+    assert api.job_action(incomplete["id"], "cancel")["status"] == "cancelled"
     assert api.job_action(review["id"], "cancel")["status"] == "cancelled"
     assert "lines" in api.logs()
     api.stop_search(search["id"])

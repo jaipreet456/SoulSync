@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 
 # The bridge API this app was written for (server: ssbridge.api.API_VERSION)
-API_VERSION = 3
+API_VERSION = 4
 
 
 class ApiError(Exception):
@@ -149,8 +149,16 @@ class BridgeApi:
     def job_quality(self, job_id, ceiling):
         return self.post(f"/api/jobs/{job_id}/quality", {"ceiling": ceiling})
 
-    def job_confirm(self, job_id):
-        return self.post(f"/api/jobs/{job_id}/confirm")
+    def job_confirm(self, job_id, accept_incomplete=False):
+        """*accept_incomplete*: the user explicitly accepted downloading from an incompletely imported playlist."""
+        return self.post(f"/api/jobs/{job_id}/confirm", {"accept_incomplete": bool(accept_incomplete)})
+
+    def job_add_tracks(self, job_id, tracks, import_report=None):
+        return self.request("POST", f"/api/jobs/{job_id}/tracks", body={"tracks": tracks, "import": import_report},
+                            timeout=60)
+
+    def job_track_candidates(self, job_id, track_id):
+        return self.get(f"/api/jobs/{job_id}/tracks/{track_id}/candidates")
 
     def logs(self, lines=200):
         return self.get("/api/logs", lines=lines)

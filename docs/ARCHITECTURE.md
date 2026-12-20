@@ -123,6 +123,14 @@ Peer metadata is self-reported. Plausibility is checked from size ÷ duration (f
 
 On the reference server, genuine 24/44.1, 24/48 and 24/96 FLAC and DSF files all verified **ok**. Analysis takes 2–6 s per FLAC and about 10 s per DSD file on a low-power CPU.
 
+## 5a. Apple Music import
+
+`client/soulsync/applemusic.py`. With the user's developer token (keyring), the playlist is read from the Apple Music API: playlist attributes, then `tracks?limit=100&offset=N` until `meta.total` is reached or Apple gives no `next` and no total says otherwise; each page gets three attempts for transient errors (timeouts, interrupted reads, 429 with `Retry-After`, 5xx). Without a token, or if Apple rejects it, the public page is parsed (`serialized-server-data`): at most 300 tracks, and its `nextIntent` (`PlaylistPaginationIntent`) is the only sign that there are more — the page's `trackCount` then equals the number embedded, so the total is unknown.
+
+Every result has an `import` report: `source`, `complete`, `reported_total` (or `at_least` when unknown), `retrieved`, `duplicates`, `unavailable` (entries without song data), `not_returned` (reported but never returned, counted only after all pages loaded), `failed_pages`, `next_offset` (resume point), `message`, `note`. `complete` is true only when every page loaded and every reported entry is accounted for. Duplicates: same Apple ID (`same_entry`) or same ISRC under another ID (`same_recording`); flagged with `duplicate_of`, not removed.
+
+The report travels with the job (`meta.import`, reduced to known fields; a report that doesn't say `complete` is treated as incomplete). Jobs created without a report (older apps, manual API use) are not restricted.
+
 ## 6. Playlist jobs: review, then download
 
 Jobs created by the app use **pre-download review** (`POST /api/jobs` with `review: true`); without it a job starts downloading as soon as it has a candidate, as before.
@@ -134,6 +142,10 @@ Job status: `analyzing → review → (confirm) running → completed`, or `canc
 **Sizes** (`plan()` → `GET /api/jobs/<id>/review`). A candidate's size is *exact* when the source reported it (the file Nicotine+ will fetch); otherwise it is estimated from the length (the source's, else Apple's) and the format (PCM rate × depth × channels × 0.6 for FLAC/ALAC, ×1 for WAV/AIFF; DSD rate × 2 bits; lossy bitrate). `total` uses each track's chosen source; `max_total` uses each track's largest fallback.
 
 **Confirm** (`POST /api/jobs/<id>/confirm`, on the Nicotine+ main thread): every *ready* track is matched against the library again (tracks that arrived meanwhile are not downloaded); tracks without a source under the quality limit become *not found*; then `DownloadManager.plan_space(max_total, in_flight)` must pass, otherwise HTTP 409 with the reason and nothing changes. It reads free space fresh: destination free − space still owed to running downloads − `max_total` ≥ the reserve; if Nicotine+'s incomplete folder is on another filesystem, its free space must also hold the largest files that download at the same time (`max_parallel_downloads`). The per-file guard (§4.6) stays in force afterwards.
+
+**Incomplete imports.** `confirm` refuses (409) when `meta.import.complete` is false unless the request carries `accept_incomplete: true` (the app sends it only after the user ticked the acknowledgement; it is recorded as `meta.accepted_incomplete_import`). `POST /api/jobs/<id>/tracks` adds tracks to a job under review — the app sends the whole re-imported playlist; entries already present are recognised by Apple ID (or title and artists), counting repeats — and puts the job back into *analyzing*.
+
+**Payload size.** `plan()` returns per track only the chosen source and `pool_size`; the candidate list of one track comes from `GET /api/jobs/<id>/tracks/<track>/candidates`. For 1,455 tracks with 13 candidates each that is ~0.8 MB instead of ~6 MB per refresh.
 
 **Cancelling** during analysis or review stops the running search and marks the tracks cancelled; no download record exists before confirmation, so nothing can be left behind. *Retry failed* on a cancelled review job starts a new analysis (and review); on other jobs it restarts downloading, as before. A track waiting in review does not count as "in flight" for other playlists; that is what the re-match on confirm is for.
 

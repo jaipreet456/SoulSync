@@ -81,12 +81,17 @@ def test_analysis_never_downloads_and_review_shows_breakdown_and_space(two):
     new = tracks["New Song"]
     # Quality hierarchy preserved (hi-res first), video excluded
     assert new["chosen"]["user"] == "hires" and new["chosen"]["exact"] is True and new["chosen"]["size"] == 90 * MB
-    assert [cand["user"] for cand in new["pool"]] == ["hires", "cd", "mp3"]
+    assert "pool" not in new and new["pool_size"] == 3, "candidate lists are fetched per track"
+    status, candidates = two.api.call("GET", f"/api/jobs/{job_id}/tracks/{new['id']}/candidates")
+    assert status == 200 and candidates["chosen"] == 0
+    assert [cand["user"] for cand in candidates["pool"]] == ["hires", "cd", "mp3"]
+    assert candidates["pool"][0]["size"] == 90 * MB and candidates["pool"][0]["exact"] is True
     assert body["size"]["exact"] == 90 * MB and body["size"]["estimated"] == 0 and body["size"]["total"] == 90 * MB
     space = body["space"]
     assert space["ok"] and space["drive"] == "HDD" and space["min_free"] == 5 * GB
     assert space["free"] == 500 * GB and space["after"] == 500 * GB - 90 * MB
     assert body["progress"] == {"analysed": 4, "total": 4, "searching": None, "eta_s": 0, "message": None}
+    assert body["import"] is None, "jobs created without an import report (older apps) are not blocked"
     nothing_downloaded(two)
 
 

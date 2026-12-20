@@ -7,8 +7,12 @@ Nothing is downloaded until the user confirms with "Download".
 
 from gi.repository import Adw, Gtk, Pango
 
+from .. import applemusic, secretstore
+from ..applemusic import track_payload  # noqa: F401  (also used by the Playlist Sync page)
 from .. import formatting as fmt
 from ..widgets import Column, DataTable, StatCard, empty_state
+
+APPLE_TOKEN_SECRET = "apple-developer-token"
 
 CEILINGS = [("best", "Best quality"), ("hires", "Up to hi-res"), ("lossless", "Up to CD"),
             ("lossy", "MP3/AAC only")]
@@ -70,6 +74,8 @@ class ReviewView:
         self._loading = False
         self._detail_key = None
         self._rendering = False
+        self._candidates = {}          # track id -> candidate list from the server, for the selected track
+        self._retrieving = False
 
         self.stack = Gtk.Stack()
         self.stack.add_named(empty_state(
@@ -109,6 +115,28 @@ class ReviewView:
         self.progress_box.append(self.progress)
         self.progress_box.append(self.progress_note)
         head.append(self.progress_box)
+
+        # Playlist import: complete, or what is missing (never presented as complete when it isn't)
+        self.import_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, visible=False)
+        self.import_label = Gtk.Label(xalign=0, wrap=True, width_chars=20)
+        self.import_note = Gtk.Label(xalign=0, wrap=True, width_chars=20)
+        self.import_note.add_css_class("dim-label")
+        import_actions = Gtk.Box(spacing=8)
+        self.retrieve_button = Gtk.Button(label="Retrieve missing tracks")
+        self.retrieve_button.set_tooltip_text("Loads the playlist from Apple Music again and adds the tracks this "
+                                              "review doesn't have yet; they are analysed before you can download.")
+        self.retrieve_button.connect("clicked", lambda *_: self._retrieve_missing())
+        self.accept_incomplete = Gtk.CheckButton()
+        self.accept_incomplete.set_child(Gtk.Label(
+            label="I understand the playlist is incomplete; allow downloading only the imported tracks",
+            xalign=0, wrap=True, width_chars=20))
+        self.accept_incomplete.connect("toggled", lambda *_: self.plan and self.render(self.plan))
+        import_actions.append(self.retrieve_button)
+        self.import_box.append(self.import_label)
+        self.import_box.append(self.import_note)
+        self.import_box.append(import_actions)
+        self.import_box.append(self.accept_incomplete)
+        head.append(self.import_box)
 
         # Summary: compact and capped in height, so the track list always has room
         summary = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -231,6 +259,8 @@ class ReviewView:
             self.job_id = job_id
             self.plan = None
             self._detail_key = None
+            self._candidates = {}
+            self.accept_incomplete.set_active(False)
             self.table.clear()
             self.details.set_reveal_child(False)
         self.stack.set_visible_child_name("review" if job_id else "empty")
@@ -289,6 +319,23 @@ class ReviewView:
         for key, card in self.cards.items():
             card.set_value(counts.get(key, 0))
 
+        report = plan.get("import")
+        import_incomplete = bool(report) and not report.get("complete")
+        self.import_box.set_visible(bool(report))
+        for css in ("success", "warning"):
+            self.import_label.remove_css_class(css)
+        if report:
+            self.import_label.set_text("Playlist import — " + (report.get("message") or ""))
+            self.import_label.add_css_class("warning" if import_incomplete else "success")
+            self.import_note.set_text(report.get("note") or "")
+            self.import_note.set_visible(import_incomplete and bool(report.get("note")))
+        self.retrieve_button.set_visible(import_incomplete and pre_download)
+        self.retrieve_button.set_sensitive(not self._retrieving)
+        self.retrieve_button.set_label("Retrieving…" if self._retrieving else "Retrieve missing tracks")
+        self.accept_incomplete.set_visible(import_incomplete and status == "review")
+        if not import_incomplete and self.accept_incomplete.get_active():
+            self.accept_incomplete.set_active(False)
+
         # Storage
         self._set_row("size", 
             ("about " if size["estimated"] else "") + fmt.size(size["total"]) + (" so far" if status == "analyzing"
@@ -343,8 +390,12 @@ class ReviewView:
             self.download_button.set_label(f"Download {downloadable} track{'s' if downloadable != 1 else ''} "
                                            f"({'~' if size['estimated'] else ''}{fmt.size(size['total'])})"
                                            if downloadable else "Nothing to download")
-            self.download_button.set_sensitive(downloadable > 0 and space["ok"])
-            self.download_button.set_tooltip_text(None if space["ok"] else " ".join(space["problems"]))
+            blocked_by_import = import_incomplete and not self.accept_incomplete.get_active()
+            self.download_button.set_sensitive(downloadable > 0 and space["ok"] and not blocked_by_import)
+            self.download_button.set_tooltip_text(
+                " ".join(space["problems"]) if not space["ok"] else
+                "The playlist was not imported completely: retrieve the missing tracks, or tick the box above to "
+                "download only the imported ones." if blocked_by_import else None)
 
         self.table.set_rows((track["id"], track) for track in plan.get("tracks") or [])
         self._on_track_selected()
@@ -366,7 +417,7 @@ class ReviewView:
             return
         status = self.plan["job"]["status"]
         key = (track["id"], track["category"], track["state"], (track.get("chosen") or {}).get("index"),
-               len(track.get("pool") or []), self.plan["ceiling"], status)
+               track.get("pool_size"), self.plan["ceiling"], status)
         self.details.set_reveal_child(True)
         if key == self._detail_key:
             return
@@ -396,14 +447,46 @@ class ReviewView:
             text = track.get("detail") or ""
         self.detail_text.set_text(text)
 
+        self._fill_candidates([], None, editable)
+        if category == "download" and track.get("pool_size"):
+            self._load_candidates(track["id"], key, editable)
+
+        child = self.detail_buttons.get_first_child()
+        while child is not None:
+            following = child.get_next_sibling()
+            self.detail_buttons.remove(child)
+            child = following
+        actions = []
+        if editable:
+            if category == "possible":
+                actions = [("have", "Mark as in library"), ("download", "Download anyway")]
+            elif category == "download":
+                actions = [("skip", "Leave out")]
+            elif category == "skipped":
+                actions = [("include", "Include again")]
+        for action, label in actions:
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _b, a=action, t=track["id"]: self._track_action(t, a))
+            self.detail_buttons.append(button)
+        self.detail_buttons.set_visible(bool(actions))
+
+    def _load_candidates(self, track_id, key, editable):
+        """The candidate list of one track (not part of the plan: it would be megabytes for big playlists)."""
+        job_id = self.job_id
+
+        def done(result):
+            if self._detail_key == key and self.job_id == job_id:
+                self._fill_candidates(result.get("pool") or [], result.get("chosen"), editable)
+
+        self.page.call(lambda api: api.job_track_candidates(job_id, track_id), done, quiet=True)
+
+    def _fill_candidates(self, pool, chosen_index, editable):
         child = self.candidates.get_first_child()
         while child is not None:
             following = child.get_next_sibling()
             self.candidates.remove(child)
             child = following
-        pool = track.get("pool") or []
-        self.candidates_scroll.set_visible(category == "download" and bool(pool))
-        chosen_index = (track.get("chosen") or {}).get("index")
+        self.candidates_scroll.set_visible(bool(pool))
         for cand in pool:
             row = Gtk.ListBoxRow(activatable=editable and cand["allowed"] and cand["index"] != chosen_index)
             row.cand_index = cand["index"]
@@ -424,25 +507,6 @@ class ReviewView:
             row.set_child(line)
             row.set_sensitive(cand["allowed"])
             self.candidates.append(row)
-
-        child = self.detail_buttons.get_first_child()
-        while child is not None:
-            following = child.get_next_sibling()
-            self.detail_buttons.remove(child)
-            child = following
-        actions = []
-        if editable:
-            if category == "possible":
-                actions = [("have", "Mark as in library"), ("download", "Download anyway")]
-            elif category == "download":
-                actions = [("skip", "Leave out")]
-            elif category == "skipped":
-                actions = [("include", "Include again")]
-        for action, label in actions:
-            button = Gtk.Button(label=label)
-            button.connect("clicked", lambda _b, a=action, t=track["id"]: self._track_action(t, a))
-            self.detail_buttons.append(button)
-        self.detail_buttons.set_visible(bool(actions))
 
     # Actions #
 
@@ -507,6 +571,10 @@ class ReviewView:
                          f"will not be downloaded: {shown}.")
         if counts["not_found"]:
             lines.append(f"{counts['not_found']} track{'s were' if counts['not_found'] != 1 else ' was'} not found.")
+        report = plan.get("import")
+        if report and not report.get("complete"):
+            lines.insert(0, f"The playlist is incomplete — {report.get('message')}. Only the imported tracks "
+                            "are downloaded; the rest are not part of this download.")
         lines.append("Free space is checked again on the server before anything starts.")
         dialog = Adw.AlertDialog(heading="Start downloading?", body="\n\n".join(lines))
         dialog.add_response("cancel", "Not yet")
@@ -534,4 +602,43 @@ class ReviewView:
                 self.page.toast(f"Could not start the download: {error}")
             self.refresh()
 
-        self.page.call(lambda api: api.job_confirm(job_id), done, failed)
+        report = (self.plan or {}).get("import")
+        accept = bool(report) and not report.get("complete") and self.accept_incomplete.get_active()
+        self.page.call(lambda api: api.job_confirm(job_id, accept_incomplete=accept), done, failed)
+
+    def _retrieve_missing(self):
+        """Import the playlist again and add what this review is missing (the server skips what it has)."""
+        plan = self.plan
+        url = (plan or {}).get("job", {}).get("source_url")
+        if not plan or not url or self._retrieving:
+            return
+        job_id = self.job_id
+        token = secretstore.lookup(APPLE_TOKEN_SECRET)
+        self._retrieving = True
+        self.render(plan)
+
+        def fetch(api):              # runs in a worker thread
+            playlist = applemusic.fetch_playlist(url, token)
+            tracks = [track_payload(track) for track in playlist["tracks"]]
+            return playlist, api.job_add_tracks(job_id, tracks, playlist["import"])
+
+        def done(result):
+            self._retrieving = False
+            playlist, added = result
+            report = playlist["import"]
+            if job_id == self.job_id:
+                self.render(added["plan"])
+            message = f"Added {added['added']} track(s); they are analysed now." if added["added"] else \
+                "No new tracks were found."
+            if not report["complete"]:
+                message += " " + report["message"] + "."
+            self.page.toast(message)
+
+        def failed(error):
+            self._retrieving = False
+            if self.plan:
+                self.render(self.plan)
+            self.page.toast(f"Could not retrieve the playlist: {error}")
+
+        self.page.call(fetch, done, failed)
+
