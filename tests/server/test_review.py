@@ -192,6 +192,31 @@ def test_cancel_writes_and_downloads_nothing(two, when):
     assert two.api.call("POST", f"/api/jobs/{job_id}/confirm")[0] == 409
 
 
+def test_retrying_a_cancelled_review_job_analyses_again(two):
+    job_id = analyse(two)
+    two.api.call("POST", f"/api/jobs/{job_id}/action", {"action": "cancel"})
+    status, job = two.api.call("POST", f"/api/jobs/{job_id}/action", {"action": "retry_failed"})
+    assert status == 200 and job["status"] == "analyzing"
+    for _ in range(40):
+        two.service.tick()
+        track = searching(two, "New Song")
+        if track is not None:
+            two.events.emit("file-search-response", search_response(track["search_token"], "cd", [CD]))
+        run_engine(two, 1)
+        if two.service.db.get_job(job_id)["status"] == "review":
+            break
+    assert two.service.db.get_job(job_id)["status"] == "review", "reviewed again before anything downloads"
+    assert by_title(plan(two, job_id))["New Song"]["category"] == "download"
+    nothing_downloaded(two)
+
+
+def test_retrying_a_cancelled_job_without_review_still_restarts_it(two):
+    status, job = two.api.call("POST", "/api/jobs", {"name": "Plain", "tracks": PLAYLIST[:1]})
+    two.api.call("POST", f"/api/jobs/{job['id']}/action", {"action": "cancel"})
+    status, job = two.api.call("POST", f"/api/jobs/{job['id']}/action", {"action": "retry_failed"})
+    assert status == 200 and job["status"] == "running"
+
+
 def test_review_decisions_skip_include_and_possible_match(two):
     job_id = analyse(two)
     tracks = by_title(plan(two, job_id))

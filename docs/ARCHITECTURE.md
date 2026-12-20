@@ -135,7 +135,7 @@ Job status: `analyzing → review → (confirm) running → completed`, or `canc
 
 **Confirm** (`POST /api/jobs/<id>/confirm`, on the Nicotine+ main thread): every *ready* track is matched against the library again (tracks that arrived meanwhile are not downloaded); tracks without a source under the quality limit become *not found*; then `DownloadManager.plan_space(max_total, in_flight)` must pass, otherwise HTTP 409 with the reason and nothing changes. It reads free space fresh: destination free − space still owed to running downloads − `max_total` ≥ the reserve; if Nicotine+'s incomplete folder is on another filesystem, its free space must also hold the largest files that download at the same time (`max_parallel_downloads`). The per-file guard (§4.6) stays in force afterwards.
 
-**Cancelling** during analysis or review stops the running search and marks the tracks cancelled; no download record exists before confirmation, so nothing can be left behind. A track waiting in review does not count as "in flight" for other playlists; that is what the re-match on confirm is for.
+**Cancelling** during analysis or review stops the running search and marks the tracks cancelled; no download record exists before confirmation, so nothing can be left behind. *Retry failed* on a cancelled review job starts a new analysis (and review); on other jobs it restarts downloading, as before. A track waiting in review does not count as "in flight" for other playlists; that is what the re-match on confirm is for.
 
 ## 7. Failure handling (playlist mode)
 

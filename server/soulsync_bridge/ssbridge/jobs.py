@@ -153,14 +153,16 @@ class PlaylistEngine:
                     self.downloads.cancel(track["download_id"])
                 self.db.update("job_tracks", track["id"], {"state": "cancelled", "detail": "Job cancelled"})
             self.db.update("jobs", job_id, {"status": "cancelled"})
-        elif action == "retry_failed" and job["status"] != "cancelled":
+        elif action == "retry_failed":
             for track in self.db.job_tracks(job_id):
                 if track["state"] in ("failed", "not_found", "cancelled"):
                     self.db.update("job_tracks", track["id"], {
                         "state": "missing", "detail": "Retrying", "query_index": 0, "candidates": [],
                         "cand_index": 0, "attempts": 0, "download_id": None})
-            # During review, searching again is part of the analysis: still nothing is downloaded
-            self.db.update("jobs", job_id, {"status": ANALYZING if job["status"] in PRE_DOWNLOAD else "running"})
+            # During review, searching again is part of the analysis: still nothing is downloaded.  A cancelled
+            # review job is restarted as a new analysis, so it is reviewed and confirmed again before downloading.
+            again = job["status"] in PRE_DOWNLOAD or (job["status"] == "cancelled" and (job.get("meta") or {}).get("review"))
+            self.db.update("jobs", job_id, {"status": ANALYZING if again else "running"})
         elif action == "delete":
             if job["status"] not in ("cancelled", "completed"):
                 raise ValueError("Cancel the job before removing it")
