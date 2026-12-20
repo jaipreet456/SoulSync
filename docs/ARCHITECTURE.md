@@ -123,15 +123,29 @@ Peer metadata is self-reported. Plausibility is checked from size ÷ duration (f
 
 On the reference server, genuine 24/44.1, 24/48 and 24/96 FLAC and DSF files all verified **ok**. Analysis takes 2–6 s per FLAC and about 10 s per DSD file on a low-power CPU.
 
-## 6. Failure handling (playlist mode)
+## 6. Playlist jobs: review, then download
 
-Track states: `pending → existing (already in the library) | possible (user decides) | missing → searching → downloading → done | next candidate | not found | failed | skipped`. Downloads add `waiting_space` and `waiting_drive`.
+Jobs created by the app use **pre-download review** (`POST /api/jobs` with `review: true`); without it a job starts downloading as soon as it has a candidate, as before.
+
+Job status: `analyzing → review → (confirm) running → completed`, or `cancelled` from any of them. While *analyzing*, tracks go through the normal matching, searching and ranking (same code, same one-search-at-a-time pacing) but a *ready* track is never started. When no track is left to analyse the job is *review*.
+
+**Candidates.** Ranking keeps the best `max_candidates` (as always) plus the best two of every other quality level (`pool`), so a quality limit chosen in review has sources without searching again. The candidates the download engine tries, in order, are derived from the pool: only those at or below the job's quality limit, the user's pick first, the rest in ranking order.
+
+**Sizes** (`plan()` → `GET /api/jobs/<id>/review`). A candidate's size is *exact* when the source reported it (the file Nicotine+ will fetch); otherwise it is estimated from the length (the source's, else Apple's) and the format (PCM rate × depth × channels × 0.6 for FLAC/ALAC, ×1 for WAV/AIFF; DSD rate × 2 bits; lossy bitrate). `total` uses each track's chosen source; `max_total` uses each track's largest fallback.
+
+**Confirm** (`POST /api/jobs/<id>/confirm`, on the Nicotine+ main thread): every *ready* track is matched against the library again (tracks that arrived meanwhile are not downloaded); tracks without a source under the quality limit become *not found*; then `DownloadManager.plan_space(max_total, in_flight)` must pass, otherwise HTTP 409 with the reason and nothing changes. It reads free space fresh: destination free − space still owed to running downloads − `max_total` ≥ the reserve; if Nicotine+'s incomplete folder is on another filesystem, its free space must also hold the largest files that download at the same time (`max_parallel_downloads`). The per-file guard (§4.6) stays in force afterwards.
+
+**Cancelling** during analysis or review stops the running search and marks the tracks cancelled; no download record exists before confirmation, so nothing can be left behind. A track waiting in review does not count as "in flight" for other playlists; that is what the re-match on confirm is for.
+
+## 7. Failure handling (playlist mode)
+
+Track states: `pending → existing (already in the library) | possible (user decides) | missing → searching → ready (→ waits for confirmation in review) → downloading → done | next candidate | not found | failed | skipped`. Downloads add `waiting_space` and `waiting_drive`.
 - A candidate fails on any of these: a Nicotine+ error status; staying queued longer than the timeout (default 10 min); stalling (default 3 min); the user going offline; failed verification; a duration mismatch.
 - A failed `(user, file)` is blocklisted permanently and never retried. A user with three or more failures is deprioritised. At most 2 candidates per user.
 - Up to `max_candidates` (default 5) are tried per track. Automated searches run one at a time, spaced 6 s apart, to respect Soulseek's rate limits.
 - Job state is in SQLite, so after a Nicotine+ restart the job continues where it stopped.
 
-## 7. Known limitations
+## 8. Known limitations
 
 - **Nicotine+ (and so the bridge) only runs while its desktop session is alive**, for example an xrdp login. After a reboot with no login, neither Nicotine+ nor SoulSync runs.
 - Apple Music public pages may embed only the first ~100 tracks of very long playlists. The app warns about this, and an official MusicKit developer token (Settings → Apple Music) fetches the whole list. Personal `pl.u-` playlists can only be read from the page.
@@ -140,9 +154,9 @@ Track states: `pending → existing (already in the library) | possible (user de
 - Duplicate detection relies on tags (or `Artist/Album/Track` folder names when tags are missing). Untagged files with unusual names may not be recognised; such tracks show as missing or *Possible match* rather than being silently skipped.
 - Tag data from peers is unreliable. Playlist downloads are named from Apple's metadata; manual downloads from the file's tags, falling back to the remote folder names.
 
-## 8. Development and tests
+## 9. Development and tests
 
-- `tests/server` covers the plugin against a fake Nicotine+ core built from the real `pynicotine` 3.3.10 classes: path safety, the space guard, no-overwrite, search → download → organise, playlist jobs with transcode rejection and fallback, and timeouts. `test_library.py`, `test_matching.py` and `test_unified_service.py` cover the multi-drive index with simulated drives (`drives.FakeProbe`): unplugging and replugging, suspect folders, nested folders, moved files, version-aware matching and the waiting-for-drive path.
+- `tests/server` covers the plugin against a fake Nicotine+ core built from the real `pynicotine` 3.3.10 classes: path safety, the space guard, no-overwrite, search → download → organise, playlist jobs with transcode rejection and fallback, and timeouts. `test_review.py` covers the pre-download review (no download before confirmation, sizes, choices, quality limits, the reserve check on confirm, cancelling, restarts). `test_library.py`, `test_matching.py` and `test_unified_service.py` cover the multi-drive index with simulated drives (`drives.FakeProbe`): unplugging and replugging, suspect folders, nested folders, moved files, version-aware matching and the waiting-for-drive path.
 - `tests/client` covers Apple Music parsing, formatting and the SSH stdio relay, plus an API contract test that runs the real client against the real bridge.
 - `scripts/dev_bridge.py` runs the bridge with a simulated Soulseek network and two simulated drives (fake peers, slow queues, stalls, a transcoder) for UI work without touching a real Soulseek account. `scripts/snapshot_ui.py` renders every page to PNG.
 - Workflow, branching, releases and the secret check are described in [DEVELOPMENT.md](DEVELOPMENT.md).

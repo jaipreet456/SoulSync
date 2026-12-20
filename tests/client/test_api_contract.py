@@ -60,6 +60,20 @@ def test_client_methods_match_server_routes(bridge):
     track_id = api.job(job["id"])["tracks"][0]["id"]
     assert api.job_track_action(job["id"], track_id, "have")["tracks"][0]["state"] == "existing"
     assert api.job_action(job["id"], "pause")["status"] in ("paused", "completed")
+    # Pre-download review
+    review = api.create_job("Review", "https://x", [{"title": "Song", "artists": ["A"]}], review=True)
+    assert review["status"] == "analyzing"
+    plan = api.job_review(review["id"])
+    assert plan["counts"]["total"] == 1 and "space" in plan and "size" in plan
+    assert api.job_quality(review["id"], "lossless")["ceiling"] == "lossless"
+    review_track = plan["tracks"][0]["id"]
+    with pytest.raises(ApiError) as not_ready:
+        api.job_track_action(review["id"], review_track, "choose", candidate=0)
+    assert not_ready.value.status == 400
+    with pytest.raises(ApiError) as still_analysing:
+        api.job_confirm(review["id"])
+    assert still_analysing.value.status == 409
+    assert api.job_action(review["id"], "cancel")["status"] == "cancelled"
     assert "lines" in api.logs()
     api.stop_search(search["id"])
 

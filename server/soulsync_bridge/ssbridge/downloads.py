@@ -121,6 +121,57 @@ class DownloadManager:
     def space_ok(self, extra):
         return self._free() - self._reserved() - extra >= self._min_free()
 
+    def plan_space(self, total_bytes, in_flight_bytes=0):
+        """Would downloading *total_bytes* more keep the reserve? (whole-playlist check, read-only)
+
+        The whole amount must fit on the destination drive.  Nicotine+'s
+        incomplete folder only holds the files that are downloading at the same
+        time (*in_flight_bytes*), so when it is on another filesystem it is
+        checked for that amount only.  Space still owed to downloads that are
+        already running is counted on both.
+        """
+        settings = self._get_settings()
+        min_free = self._min_free()
+        reserved = self._reserved()
+        drive = self.dest_status()
+        result = {"min_free": min_free, "reserved": reserved, "total": int(total_bytes),
+                  "drive": drive.get("label"), "drive_online": bool(drive.get("online")),
+                  "free": None, "after": None, "ok": False, "incomplete": None, "problems": []}
+        if not drive.get("online"):
+            result["problems"].append(self._drive_message(drive))
+            return result
+        try:
+            free = free_bytes(settings["dest_root"])
+        except OSError as error:
+            result["problems"].append(f"Free space unknown: {error}")
+            return result
+        after = free - reserved - int(total_bytes)
+        result.update(free=free, after=after)
+        if after < min_free:
+            result["problems"].append(
+                f"Needs {_gb(total_bytes)}; the {drive.get('label') or 'download'} drive has {_gb(free)} free"
+                + (f" ({_gb(reserved)} still owed to running downloads)" if reserved else "")
+                + f", so {_gb(max(0, after))} would remain — below the {_gb(min_free)} reserve. "
+                f"Deselect tracks or choose a lower quality (about {_gb(min_free - after)} less needed).")
+
+        incomplete = self.adapter.incomplete_folder() if hasattr(self.adapter, "incomplete_folder") else None
+        if incomplete:
+            try:
+                if not same_filesystem(incomplete, settings["dest_root"]):
+                    incomplete_free = free_bytes(incomplete)
+                    incomplete_after = incomplete_free - reserved - int(in_flight_bytes)
+                    result["incomplete"] = {"free": incomplete_free, "needed": int(in_flight_bytes),
+                                            "after": incomplete_after}
+                    if incomplete_after < min_free:
+                        result["problems"].append(
+                            f"Nicotine+'s incomplete-downloads folder is on another drive with {_gb(incomplete_free)} "
+                            f"free; the largest files downloading at the same time need {_gb(in_flight_bytes)}, "
+                            f"which would leave less than the {_gb(min_free)} reserve there.")
+            except OSError:
+                pass
+        result["ok"] = not result["problems"]
+        return result
+
     def _set(self, record, persist=True, **values):
         with self._lock:
             record.update(values)
@@ -626,6 +677,23 @@ class DownloadManager:
     def counts(self):
         rows = self.db.query("SELECT status, COUNT(*) AS n FROM downloads GROUP BY status")
         return {row["status"]: row["n"] for row in rows}
+
+
+def _gb(value):
+    value = max(0, value)
+    return f"{value / GB:.1f} GB" if value >= GB else f"{value / 1024 ** 2:.0f} MB"
+
+
+def _existing(path):
+    """Nearest existing folder of *path* (the destination may not exist yet)."""
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe) and os.path.dirname(probe) != probe:
+        probe = os.path.dirname(probe)
+    return probe
+
+
+def same_filesystem(first, second):
+    return os.stat(_existing(first)).st_dev == os.stat(_existing(second)).st_dev
 
 
 def _first(*values):

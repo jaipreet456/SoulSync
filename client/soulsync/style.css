@@ -155,3 +155,4 @@
   font-family: monospace;
   font-size: 0.85em;
 }
+.plain-flow > flowboxchild { background: none; padding: 0; }

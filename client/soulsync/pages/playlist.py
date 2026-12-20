@@ -6,6 +6,7 @@ from .. import applemusic, secretstore
 from .. import formatting as fmt
 from ..widgets import Column, DataTable, StatCard, empty_state, load_image_async, run_async
 from .base import Page
+from .review import ReviewView
 
 APPLE_TOKEN_SECRET = "apple-developer-token"
 
@@ -26,7 +27,9 @@ STATE_CSS = {
     "missing": "st-wait", "ready": "st-wait", "searching": "st-active", "downloading": "st-active",
     "failed": "st-bad", "not_found": "st-bad",
 }
-JOB_STATUS = {"running": "Running", "paused": "Paused", "completed": "Completed", "cancelled": "Cancelled"}
+JOB_STATUS = {"running": "Running", "paused": "Paused", "completed": "Completed", "cancelled": "Cancelled",
+              "analyzing": "Analyzing", "review": "Waiting for review"}
+PRE_DOWNLOAD = ("analyzing", "review")
 
 
 def _artists(data):
@@ -62,8 +65,10 @@ class PlaylistPage(Page):
         self._job_loading = False
         self._ticks = 0
 
+        self.review = ReviewView(self)
         self.view_stack = Adw.ViewStack()
         self.view_stack.add_titled_with_icon(self._build_new(), "new", "New Sync", "list-add-symbolic")
+        self.view_stack.add_titled_with_icon(self.review.widget, "review", "Review", "view-list-bullet-symbolic")
         self.view_stack.add_titled_with_icon(self._build_jobs(), "jobs", "Sync Jobs",
                                              "media-playlist-repeat-symbolic")
         switcher = Adw.InlineViewSwitcher(stack=self.view_stack, halign=Gtk.Align.CENTER)
@@ -73,7 +78,7 @@ class PlaylistPage(Page):
         root.append(switcher)
         root.append(self.view_stack)
         self.view_stack.set_vexpand(True)
-        self.view_stack.connect("notify::visible-child-name", lambda *_: self._refresh_jobs())
+        self.view_stack.connect("notify::visible-child-name", lambda *_: self._on_view_changed())
         self.widget = root
 
     # ----- New sync view ----- #
@@ -147,8 +152,9 @@ class PlaylistPage(Page):
         self.new_stack = Gtk.Stack()
         self.new_stack.add_named(empty_state(
             "media-playlist-shuffle-symbolic", "Sync an Apple Music playlist",
-            "Paste a public playlist link. SoulSync checks which songs you already have, then finds the best "
-            "available quality for the missing ones and downloads them into SoulSync-Test on the server."), "empty")
+            "Paste a public playlist link. SoulSync checks which songs you already have, finds the best "
+            "available quality for the missing ones and shows you the sources and the space they need. "
+            "Nothing is downloaded until you confirm."), "empty")
         self.new_stack.add_named(self.tracks_table, "tracks")
         box.append(self.new_stack)
 
@@ -157,7 +163,9 @@ class PlaylistPage(Page):
             button = Gtk.Button(label=label)
             button.connect("clicked", lambda _b, m=mode: self._select(m))
             action_bar.pack_start(button)
-        self.start_button = Gtk.Button(label="Start sync", sensitive=False)
+        self.start_button = Gtk.Button(label="Analyze", sensitive=False)
+        self.start_button.set_tooltip_text("Finds sources and works out the download size on the server. "
+                                           "Nothing is downloaded until you confirm in Review.")
         self.start_button.add_css_class("suggested-action")
         self.start_button.connect("clicked", lambda *_: self._start_sync())
         action_bar.pack_end(self.start_button)
@@ -278,8 +286,8 @@ class PlaylistPage(Page):
         self.s_missing.set_value(missing)
         self.s_selected.set_value(selected)
         self.start_button.set_sensitive(selected > 0)
-        self.start_button.set_label(f"Sync {selected} track{'s' if selected != 1 else ''}" if selected
-                                    else "Start sync")
+        self.start_button.set_label(f"Analyze {selected} track{'s' if selected != 1 else ''}" if selected
+                                    else "Analyze")
 
     def _start_sync(self):
         playlist = self.playlist
@@ -295,16 +303,48 @@ class PlaylistPage(Page):
         self.start_button.set_sensitive(False)
 
         def done(job):
-            self.toast(f"Sync started on the server: {job['name']}")
+            self.start_button.set_sensitive(True)
+            self.toast(f"Analyzing on the server: {job['name']}. Nothing is downloaded until you confirm.")
             self.selected_job = job["id"]
-            self.view_stack.set_visible_child_name("jobs")
+            self.review.set_job(job["id"])
+            self.view_stack.set_visible_child_name("review")
             self._refresh_jobs()
 
         def failed(error):
             self.start_button.set_sensitive(True)
-            self.toast(f"Could not start sync: {error}")
+            self.toast(f"Could not start the analysis: {error}")
 
-        self.call(lambda api: api.create_job(playlist["name"], playlist.get("url"), tracks, meta), done, failed)
+        self.call(lambda api: api.create_job(playlist["name"], playlist.get("url"), tracks, meta, review=True),
+                  done, failed)
+
+    def show_review(self, job_id):
+        self.review.set_job(job_id)
+        self.view_stack.set_visible_child_name("review")
+
+    def show_job(self, job_id):
+        self.selected_job = job_id
+        self.view_stack.set_visible_child_name("jobs")
+        self._refresh_jobs()
+        self._refresh_job()
+
+    def _on_view_changed(self):
+        name = self.view_stack.get_visible_child_name()
+        if name == "review":
+            if self.review.job_id is None:
+                self._open_latest_review()
+            else:
+                self.review.refresh()
+        else:
+            self._refresh_jobs()
+
+    def _open_latest_review(self):
+        """Back in the app (e.g. after a restart): show the newest playlist that is analysing or waiting."""
+        def done(payload):
+            waiting = [job for job in payload.get("jobs") or [] if job["status"] in PRE_DOWNLOAD]
+            if waiting and self.review.job_id is None:
+                self.review.set_job(max(waiting, key=lambda job: job["id"])["id"])
+
+        self.call(lambda api: api.jobs(), done, quiet=True)
 
     # ----- Jobs view ----- #
 
@@ -350,6 +390,11 @@ class PlaylistPage(Page):
 
         actions = Gtk.Box(spacing=6)
         self.job_buttons = {}
+        review_button = Gtk.Button(label="Open review")
+        review_button.add_css_class("suggested-action")
+        review_button.connect("clicked", lambda *_: self.selected_job and self.show_review(self.selected_job))
+        actions.append(review_button)
+        self.job_buttons["review"] = review_button
         for action, label in (("pause", "Pause"), ("resume", "Resume"), ("retry_failed", "Retry failed"),
                               ("cancel", "Cancel"), ("delete", "Remove")):
             button = Gtk.Button(label=label)
@@ -516,8 +561,8 @@ class PlaylistPage(Page):
         self.job_status.set_text(JOB_STATUS.get(status, status))
         for css in ("st-ok", "st-active", "st-wait", "st-muted", "st-bad"):
             self.job_status.remove_css_class(css)
-        self.job_status.add_css_class({"running": "st-active", "paused": "st-wait", "completed": "st-ok"}
-                                      .get(status, "st-muted"))
+        self.job_status.add_css_class({"running": "st-active", "paused": "st-wait", "completed": "st-ok",
+                                       "analyzing": "st-active", "review": "st-wait"}.get(status, "st-muted"))
         active = counts["searching"] + counts["downloading"] + counts["pending"]
         values = {"total": counts["total"], "existing": counts["existing"], "possible": counts.get("possible", 0),
                   "missing": counts["missing"],
@@ -534,10 +579,12 @@ class PlaylistPage(Page):
         source = job.get("source_url") or ""
         self.job_message.set_text(message or (f"Source: {source}" if source else ""))
 
+        self.job_buttons["review"].set_visible(status in PRE_DOWNLOAD)
         self.job_buttons["pause"].set_visible(status == "running")
         self.job_buttons["resume"].set_visible(status in ("paused", "completed"))
         self.job_buttons["retry_failed"].set_sensitive(counts["failed"] + counts.get("cancelled", 0) > 0)
-        self.job_buttons["cancel"].set_visible(status in ("running", "paused"))
+        self.job_buttons["retry_failed"].set_visible(status not in PRE_DOWNLOAD)
+        self.job_buttons["cancel"].set_visible(status in ("running", "paused") + PRE_DOWNLOAD)
         self.job_buttons["delete"].set_visible(status in ("cancelled", "completed"))
         self.job_tracks.set_rows((track["id"], track) for track in job.get("tracks") or [])
         self._on_job_track_selected()
@@ -600,9 +647,15 @@ class PlaylistPage(Page):
 
     def on_show(self):
         self._refresh_jobs()
+        if self.view_stack.get_visible_child_name() == "review":
+            self._on_view_changed()
 
     def on_tick(self):
         self._ticks += 1
+        if self.view_stack.get_visible_child_name() == "review":
+            # Every second while analysing, every 3 s while waiting (free space can change)
+            if self.review.analysing or self._ticks % 3 == 0:
+                self.review.refresh()
         if self.view_stack.get_visible_child_name() == "jobs":
             if self._ticks % 2 == 0:
                 self._refresh_job()
@@ -612,5 +665,6 @@ class PlaylistPage(Page):
     def on_connection_changed(self, connected):
         if connected:
             self._refresh_jobs()
+            self.review.refresh()
             if self.playlist and any(t.get("match") in (None, "unknown") for t in self.playlist["tracks"]):
                 self._check_library()
