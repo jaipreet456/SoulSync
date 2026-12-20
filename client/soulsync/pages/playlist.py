@@ -7,9 +7,8 @@ from ..api import API_VERSION, ApiError
 from .. import formatting as fmt
 from ..widgets import Column, DataTable, StatCard, empty_state, load_image_async, run_async
 from .base import Page
-from .review import ReviewView
-
-APPLE_TOKEN_SECRET = "apple-developer-token"
+from ..applemusic import track_payload
+from .review import APPLE_TOKEN_SECRET, ReviewView
 
 MATCH_LABELS = {"existing": "In library", "possible": "Possible match", "missing": "Missing",
                 None: "Checking…", "unknown": "Not checked"}
@@ -38,12 +37,18 @@ def _artists(data):
 
 
 def _match_text(data):
+    if data.get("duplicate_of"):
+        return f"Duplicate of #{data['duplicate_of']}"
     label = MATCH_LABELS.get(data.get("match"), "")
     location = data.get("match_location")
     return f"{label} · {location}" if location and data.get("match") in ("existing", "possible") else label
 
 
 def _match_tooltip(data):
+    if data.get("duplicate_of"):
+        return ("The same Apple Music entry appears earlier in the playlist." if data.get("duplicate_kind") ==
+                "same_entry" else "The same recording (same ISRC) appears earlier in the playlist, from another "
+                                  "release.") + " Not synced unless you tick it."
     if not data.get("match_path"):
         return None
     lines = [data["match_path"]]
@@ -117,9 +122,13 @@ class PlaylistPage(Page):
         self.pl_meta.add_css_class("dim-label")
         self.pl_warning = Gtk.Label(xalign=0, wrap=True, visible=False)
         self.pl_warning.add_css_class("warning")
+        self.import_retry = Gtk.Button(label="Try again", visible=False, halign=Gtk.Align.START)
+        self.import_retry.set_tooltip_text("Load the playlist again from Apple Music, continuing where it stopped")
+        self.import_retry.connect("clicked", lambda *_: self._retry_import())
         info.append(self.pl_name)
         info.append(self.pl_meta)
         info.append(self.pl_warning)
+        info.append(self.import_retry)
         header.append(info)
         stats = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=2, min_children_per_line=2,
                             column_spacing=8, row_spacing=8, homogeneous=True, valign=Gtk.Align.CENTER)
@@ -146,7 +155,8 @@ class PlaylistPage(Page):
             Column("Length", lambda d: fmt.duration((d.get("duration_ms") or 0) / 1000),
                    sort=lambda d: d.get("duration_ms"), width=70, xalign=1, monospace=True),
             Column("In collection", _match_text, kind="badge", width=170,
-                   sort=lambda d: d.get("match") or "", css=lambda d: [MATCH_CSS.get(d.get("match"), "st-muted")],
+                   sort=lambda d: d.get("match") or "",
+                   css=lambda d: ["st-muted" if d.get("duplicate_of") else MATCH_CSS.get(d.get("match"), "st-muted")],
                    tooltip=_match_tooltip),
         ]
         self.tracks_table = DataTable(columns, multi=False)
@@ -186,38 +196,55 @@ class PlaylistPage(Page):
             return
         self.load_button.set_sensitive(False)
         self.load_spinner.start()
+        self._fetch(url)
+
+    def _fetch(self, url, resume=None):
         token = secretstore.lookup(APPLE_TOKEN_SECRET)
+        self.load_button.set_sensitive(False)
+        self.import_retry.set_sensitive(False)
+        self.load_spinner.start()
 
         def done(playlist):
             self.load_button.set_sensitive(True)
+            self.import_retry.set_sensitive(True)
             self.load_spinner.stop()
-            self._show_playlist(playlist)
+            self._show_playlist(playlist, previous=resume)
 
         def failed(error):
             self.load_button.set_sensitive(True)
+            self.import_retry.set_sensitive(True)
             self.load_spinner.stop()
             self.toast(f"Could not load playlist: {error}")
 
-        run_async(lambda: applemusic.fetch_playlist(url, token), done, failed)
+        run_async(lambda: applemusic.fetch_playlist(url, token, resume=resume), done, failed)
 
-    def _show_playlist(self, playlist):
+    def _retry_import(self):
+        if self.playlist:
+            self._fetch(self.playlist["url"], resume=self.playlist)
+
+    def _show_playlist(self, playlist, previous=None):
         self.playlist = playlist
+        # After "Try again" keep the user's ticks for the tracks that were already there
+        kept = {(t.get("position"), t.get("apple_id")): t.get("selected") for t in (previous or {}).get("tracks") or []}
         for track in playlist["tracks"]:
-            track["selected"] = True
+            key = (track.get("position"), track.get("apple_id"))
+            track["selected"] = kept[key] if key in kept else not track.get("duplicate_of")
             track["match"] = None
+        report = playlist.get("import") or {}
         self.pl_name.set_text(playlist["name"])
         meta = [playlist.get("curator") or "", f"{len(playlist['tracks'])} tracks"]
         total_ms = sum(track.get("duration_ms") or 0 for track in playlist["tracks"])
         if total_ms:
             meta.append(fmt.eta(total_ms / 1000))
         self.pl_meta.set_text(" · ".join(part for part in meta if part))
-        if playlist.get("truncated"):
-            self.pl_warning.set_text(
-                f"Apple's public page only included {len(playlist['tracks'])} of {playlist['track_count']} tracks. "
-                "Add an Apple Music developer token in Settings to read the full playlist.")
-            self.pl_warning.set_visible(True)
-        else:
-            self.pl_warning.set_visible(False)
+        complete = bool(report.get("complete"))
+        for css in ("warning", "success"):
+            self.pl_warning.remove_css_class(css)
+        self.pl_warning.add_css_class("success" if complete else "warning")
+        self.pl_warning.set_text(report.get("message", "") + ("" if complete or not report.get("note")
+                                                               else ". " + report["note"]))
+        self.pl_warning.set_visible(bool(report))
+        self.import_retry.set_visible(bool(report) and not complete)
         self.artwork.set_paintable(None)
         load_image_async(self.artwork, playlist.get("artwork"))
         self.pl_header.set_visible(True)
@@ -271,7 +298,7 @@ class PlaylistPage(Page):
             elif mode == "none":
                 track["selected"] = False
             else:
-                track["selected"] = track.get("match") not in ("existing", "possible")
+                track["selected"] = track.get("match") not in ("existing", "possible") and not track.get("duplicate_of")
             self.tracks_table.update_row(track["position"], track)
         self._update_counts()
 
@@ -294,13 +321,27 @@ class PlaylistPage(Page):
         playlist = self.playlist
         if not playlist:
             return
-        tracks = [{
-            "title": t["title"], "artists": t["artists"], "album": t.get("album"), "duration_ms": t.get("duration_ms"),
-            "apple_id": t.get("apple_id"), "isrc": t.get("isrc"), "artwork": t.get("artwork"),
-            "track_number": t.get("track_number"), "explicit": t.get("explicit"), "selected": bool(t.get("selected")),
-        } for t in playlist["tracks"]]
+        report = playlist.get("import") or {}
+        if report and not report.get("complete"):
+            parts = [f"{report.get('message')}.", report.get("note"),
+                     f"If you analyze it now, only the {len(playlist['tracks'])} imported tracks are checked. The "
+                     "review will say that the playlist is incomplete, and downloading stays blocked until you "
+                     "retrieve the missing tracks there or explicitly accept the incomplete playlist."]
+            dialog = Adw.AlertDialog(heading="This playlist was not imported completely",
+                                     body="\n\n".join(part for part in parts if part))
+            dialog.add_response("cancel", "Don't analyze")
+            dialog.add_response("analyze", "Analyze the imported tracks")
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            dialog.connect("response", lambda _d, response: response == "analyze" and self._create_job(playlist))
+            dialog.present(self.window)
+            return
+        self._create_job(playlist)
+
+    def _create_job(self, playlist):
+        tracks = [track_payload(t) for t in playlist["tracks"]]
         meta = {"curator": playlist.get("curator"), "artwork": playlist.get("artwork"),
-                "storefront": playlist.get("storefront")}
+                "storefront": playlist.get("storefront"), "import": playlist.get("import")}
         self.start_button.set_sensitive(False)
 
         def done(job):

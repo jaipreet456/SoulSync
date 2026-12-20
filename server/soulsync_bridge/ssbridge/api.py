@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 from .util import log, log_exception
 
 MAX_BODY = 8 * 1024 * 1024
-API_VERSION = 3
+API_VERSION = 4
 
 
 class ApiError(Exception):

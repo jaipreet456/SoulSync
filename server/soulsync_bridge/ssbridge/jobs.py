@@ -42,6 +42,35 @@ ANALYZING, REVIEW = "analyzing", "review"
 PRE_DOWNLOAD = {ANALYZING, REVIEW}
 UNANALYZED = {"new", "missing", "searching"}
 TIER_KEEP = 2        # best candidates kept per quality level beyond max_candidates (quality ceiling)
+TRACK_META = ("apple_id", "isrc", "artwork", "track_number", "disc_number", "explicit", "position", "duplicate_of",
+              "duplicate_kind")
+IMPORT_FIELDS = {"source": str, "complete": bool, "reported_total": int, "at_least": int, "retrieved": int,
+                 "duplicates": int, "unavailable": int, "not_returned": int, "next_offset": int, "message": str,
+                 "note": str}
+
+
+def clean_import(report):
+    """The app's playlist-import report, reduced to known fields (stored with the job)."""
+    report = report if isinstance(report, dict) else {}
+    clean = {}
+    for key, kind in IMPORT_FIELDS.items():
+        value = report.get(key)
+        if value is None:
+            continue
+        try:
+            clean[key] = bool(value) if kind is bool else int(value) if kind is int else str(value)[:500]
+        except (TypeError, ValueError):
+            continue
+    clean["failed_pages"] = len(report.get("failed_pages") or []) if isinstance(report.get("failed_pages"), list) \
+        else int(report.get("failed_pages") or 0)
+    clean.setdefault("complete", False)       # a report that does not say "complete" is not trusted as complete
+    return clean
+
+
+def _entry_key(title, artists, apple_id):
+    if apple_id:
+        return ("id", str(apple_id))
+    return ("text", str(title).casefold(), tuple(str(artist).casefold() for artist in artists or []))
 
 
 def track_identity(title, artists):
@@ -111,28 +140,81 @@ class PlaylistEngine:
         meta = dict(meta or {})
         if review:
             meta.update(review=True, ceiling="best", analysis_started=now)
+        if "import" in meta:
+            meta["import"] = clean_import(meta["import"])
         job_id = self.db.insert("jobs", {"name": name or "Playlist", "source_url": source_url,
                                          "status": ANALYZING if review else "running",
                                          "meta": meta, "created": now, "updated": now})
-        for index, track in enumerate(tracks):
+        added, without_title = self._insert_tracks(job_id, tracks, 0, now)
+        if without_title:
+            meta.setdefault("import", {})["without_title"] = without_title
+            self.db.update("jobs", job_id, {"meta": meta})
+        log("Created playlist job %s (%s) with %d tracks", job_id, name, added, to_nicotine=True)
+        return job_id
+
+    def _insert_tracks(self, job_id, tracks, first_idx, now):
+        """Insert playlist entries; returns (inserted, skipped for having no title)."""
+        added = without_title = 0
+        for offset, track in enumerate(tracks):
             title = str(track.get("title") or "").strip()
             if not title:
+                without_title += 1
                 continue
             artists = [str(artist) for artist in (track.get("artists") or []) if str(artist).strip()]
             if not artists and track.get("artist"):
                 artists = [str(track["artist"])]
             selected = track.get("selected", True)
+            duplicate = track.get("duplicate_of")
             self.db.insert("job_tracks", {
-                "job_id": job_id, "idx": index, "title": title, "artists": artists,
+                "job_id": job_id, "idx": first_idx + offset, "title": title, "artists": artists,
                 "album": track.get("album") or "", "duration_ms": int(track.get("duration_ms") or 0) or None,
-                "meta": {key: track.get(key) for key in ("apple_id", "isrc", "artwork", "track_number", "explicit")
-                         if track.get(key) is not None},
+                "meta": {key: track.get(key) for key in TRACK_META if track.get(key) is not None},
                 "state": "new" if selected else "skipped",
-                "detail": None if selected else "Deselected",
+                "detail": None if selected else (f"Duplicate of #{duplicate} in the playlist" if duplicate
+                                                 else "Deselected"),
                 "updated": now,
             })
-        log("Created playlist job %s (%s) with %d tracks", job_id, name, len(tracks), to_nicotine=True)
-        return job_id
+            added += 1
+        return added, without_title
+
+    def add_tracks(self, job_id, tracks, import_report=None):
+        """Add tracks retrieved later (the rest of an incomplete playlist) to a job under review.
+
+        Entries the job already has are recognised by Apple ID (or title and
+        artists), counting repeats, so the whole re-imported playlist can be
+        sent.  The job goes back to analysing; nothing is downloaded.
+        """
+        job = self.db.get_job(job_id)
+        if job is None:
+            raise KeyError("No such job")
+        if job["status"] not in PRE_DOWNLOAD:
+            raise ValueError("Tracks can only be added before downloading starts")
+        existing = {}
+        rows = self.db.job_tracks(job_id)
+        for row in rows:
+            key = _entry_key(row["title"], row["artists"], (row.get("meta") or {}).get("apple_id"))
+            existing[key] = existing.get(key, 0) + 1
+        new = []
+        for track in tracks:
+            artists = track.get("artists") or ([track["artist"]] if track.get("artist") else [])
+            key = _entry_key(str(track.get("title") or "").strip(), artists, track.get("apple_id"))
+            if existing.get(key):
+                existing[key] -= 1
+            else:
+                new.append(track)
+        now = time.time()
+        added, without_title = self._insert_tracks(job_id, new, max([row["idx"] for row in rows] or [-1]) + 1, now)
+        meta = dict(job.get("meta") or {})
+        if import_report is not None:
+            meta["import"] = clean_import(import_report)
+            if without_title:
+                meta["import"]["without_title"] = without_title
+        values = {"meta": meta}
+        if added:
+            values["status"] = ANALYZING
+        self.db.update("jobs", job_id, values)
+        log("Playlist job %s: %d track(s) added after re-importing", job_id, added, to_nicotine=True)
+        return added
 
     def action(self, job_id, action):
         job = self.db.get_job(job_id)
@@ -266,11 +348,13 @@ class PlaylistEngine:
             values["state"] = state
         self.db.update("job_tracks", track["id"], values)
 
-    def confirm(self, job_id):
+    def confirm(self, job_id, accept_incomplete=False):
         """The user's "Download": re-check library and space, then let the job download.
 
         Raises ValueError (nothing changes except tracks that arrived in the
-        library meanwhile) if the downloads would break the free-space reserve.
+        library meanwhile) if the downloads would break the free-space reserve,
+        or if the playlist import was incomplete and the user has not explicitly
+        accepted that (*accept_incomplete*).
         """
         job = self.db.get_job(job_id)
         if job is None:
@@ -278,6 +362,10 @@ class PlaylistEngine:
         if job["status"] != REVIEW:
             raise ValueError("Analysis is still running" if job["status"] == ANALYZING
                              else f"This playlist is {job['status']}, not waiting for confirmation")
+        report = (job.get("meta") or {}).get("import")
+        if report is not None and not report.get("complete") and not accept_incomplete:
+            raise ValueError(incomplete_message(report) + " Retrieve the missing tracks first, or confirm that you "
+                             "want to download from the incomplete playlist.")
         settings = self._get_settings()
         for track in self.db.job_tracks(job_id):
             if track["state"] != "ready":
@@ -296,6 +384,8 @@ class PlaylistEngine:
         meta = dict(job.get("meta") or {})
         meta.update(confirmed=time.time(), confirmed_bytes=plan["size"]["total"],
                     confirmed_max_bytes=plan["size"]["max_total"])
+        if report is not None and not report.get("complete"):
+            meta["accepted_incomplete_import"] = {"at": time.time(), "message": incomplete_message(report)}
         self.db.update("jobs", job_id, {"status": "running", "meta": meta})
         log("Playlist job %s confirmed: %d track(s), about %.1f GB", job_id, plan["counts"]["download"],
             plan["size"]["total"] / 1024 ** 3, to_nicotine=True)
@@ -580,6 +670,23 @@ class PlaylistEngine:
 
     # Pre-download review #
 
+    def track_candidates(self, job_id, track_id):
+        """Every candidate source of one track under review (the review screen asks per selected track)."""
+        job = self.db.get_job(job_id)
+        track = self.db.get_track(track_id)
+        if job is None or track is None or track["job_id"] != job_id:
+            raise KeyError("No such track")
+        ceiling = (job.get("meta") or {}).get("ceiling") or "best"
+        pool = (track.get("meta") or {}).get("pool") or [] if track["state"] == "ready" else []
+        candidates = track.get("candidates") or []
+        chosen = None
+        if candidates:
+            chosen = next((i for i, cand in enumerate(pool) if cand["user"] == candidates[0]["user"]
+                           and cand["path"] == candidates[0]["path"]), None)
+        return {"track_id": track_id, "chosen": chosen,
+                "pool": [_candidate_view(cand, index, track.get("duration_ms"), ceiling)
+                         for index, cand in enumerate(pool)]}
+
     def plan(self, job_id, include_tracks=True):
         """Everything the review screen shows: progress, track breakdown, download size and free space.
 
@@ -647,8 +754,11 @@ class PlaylistEngine:
                     chosen["index"] = next((i for i, cand in enumerate(pool) if cand["user"] == first["user"]
                                             and cand["path"] == first["path"]), None)
                     item["max_size"] = per_track_max[-1]
-                item["pool"] = [_candidate_view(cand, index, track.get("duration_ms"), ceiling)
-                                for index, cand in enumerate(pool)] if state == "ready" else []
+                # The candidate list itself comes from track_candidates() (it would make this reply megabytes
+                # long for big playlists); here only how many there are
+                item["pool_size"] = len(pool) if state == "ready" else 0
+                item["position"] = meta.get("position")
+                item["duplicate_of"] = meta.get("duplicate_of")
                 items.append(item)
 
         size["total"] = size["exact"] + size["estimated"]
@@ -658,6 +768,7 @@ class PlaylistEngine:
         per_search = float(settings["search_wait_s"]) + float(settings["search_interval_s"])
         result = {
             "job": self.public_job(job), "ceiling": ceiling, "counts": counts, "size": size,
+            "import": (job.get("meta") or {}).get("import"),
             "space": self.downloads.plan_space(size["max_total"], in_flight),
             "progress": {"analysed": analysed, "total": counts["total"], "searching": searching,
                          "eta_s": round(counts["pending"] * per_search) if job["status"] == ANALYZING else 0,
@@ -719,3 +830,15 @@ class PlaylistEngine:
                 items.append(item)
             result["tracks"] = items
         return result
+
+
+def incomplete_message(report):
+    """Why a playlist import is incomplete, in one sentence."""
+    retrieved = report.get("retrieved")
+    if report.get("reported_total") is not None:
+        text = f"Only {retrieved} of the playlist's {report['reported_total']} tracks were imported."
+    elif report.get("at_least"):
+        text = f"Only {retrieved} tracks were imported; the playlist has at least {report['at_least']}."
+    else:
+        text = "The playlist import is incomplete."
+    return text

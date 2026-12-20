@@ -44,6 +44,7 @@ def test_parse_page_extracts_full_metadata():
     playlist = am.parse_page(html)
     assert playlist["name"] == "My Mix" and playlist["curator"] == "Curator Name"
     assert playlist["track_count"] == 2 and not playlist["truncated"]
+    assert playlist["import"]["complete"] is True and playlist["import"]["retrieved"] == 2
     first = playlist["tracks"][0]
     assert first["title"] == "BbY WOW" and first["artists"] == ["KAROL G", "Judeline"]
     assert first["album"] == "NO ME ARREPIENTO" and first["duration_ms"] == 225835
@@ -54,6 +55,7 @@ def test_parse_page_extracts_full_metadata():
 def test_truncated_playlists_are_flagged():
     playlist = am.parse_page(page_html([("A", ["X"], "B", 1000)], track_count=250))
     assert playlist["truncated"] is True
+    assert playlist["import"]["complete"] is False and playlist["import"]["reported_total"] == 250
 
 
 def test_ld_json_fallback():
