@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 
 # The bridge API this app was written for (server: ssbridge.api.API_VERSION)
-API_VERSION = 2
+API_VERSION = 3
 
 
 class ApiError(Exception):

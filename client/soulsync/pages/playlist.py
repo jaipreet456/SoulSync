@@ -3,6 +3,7 @@
 from gi.repository import Adw, Gtk, Pango
 
 from .. import applemusic, secretstore
+from ..api import API_VERSION, ApiError
 from .. import formatting as fmt
 from ..widgets import Column, DataTable, StatCard, empty_state, load_image_async, run_async
 from .base import Page
@@ -314,8 +315,15 @@ class PlaylistPage(Page):
             self.start_button.set_sensitive(True)
             self.toast(f"Could not start the analysis: {error}")
 
-        self.call(lambda api: api.create_job(playlist["name"], playlist.get("url"), tracks, meta, review=True),
-                  done, failed)
+        def create(api):
+            # An older bridge would ignore "review" and start downloading straight away: refuse instead
+            bridge = api.ping().get("api") or 0
+            if bridge < API_VERSION:
+                raise ApiError(426, "The SoulSync Bridge on the server is older than this app and can't do a "
+                                    "pre-download review. Update the bridge first; nothing was started.")
+            return api.create_job(playlist["name"], playlist.get("url"), tracks, meta, review=True)
+
+        self.call(create, done, failed)
 
     def show_review(self, job_id):
         self.review.set_job(job_id)
