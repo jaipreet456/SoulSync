@@ -20,6 +20,25 @@ Without a token, SoulSync still imports the first 300 tracks, but it marks the i
 tracks imported; the playlist has at least 301"), asks before analysing it, and the review blocks *Download*
 until you either retrieve the rest or explicitly accept an incomplete playlist.
 
+## Status
+
+- **Without a token** (the default): tested, including against a real 1,455-track public playlist — SoulSync
+  imports the first 300 tracks and reports *Incomplete: 300 tracks imported; the playlist has at least 301*.
+  This is a supported way to use SoulSync; a token is optional.
+- **With a token:** implemented and covered by automated tests against a simulated Apple Music API, but
+  **not yet verified against Apple itself**. It counts as verified only after the real-world test at the end
+  of this page has passed.
+
+## Is a token worth it? (deciding on the membership)
+
+- Cost: the Apple Developer Program is a paid yearly membership (US$99 per year; local pricing may differ).
+  SoulSync needs nothing else from it than one MusicKit key.
+- What you get: complete imports of playlists longer than 300 tracks, with ISRC codes (more reliable
+  duplicate detection and library matching).
+- Without it: playlists up to 300 tracks import completely; longer ones import their first 300 tracks,
+  clearly marked incomplete. You can still analyse and — after explicitly accepting it — download those.
+  Splitting a long playlist into playlists of at most 300 tracks in Apple Music also gives complete imports.
+
 ## What you need
 
 1. A paid **Apple Developer Program** membership (developer.apple.com/programs).
@@ -32,8 +51,14 @@ until you either retrieve the rest or explicitly accept an incomplete playlist.
       **Key ID**.
 3. Your **Team ID** (*Membership details* in your developer account).
 
-Keep the `.p8` file private, like a password: anyone with it can create tokens for your account. Don't put it
-in the SoulSync folder or in git.
+Keep the `.p8` file private, like a password: anyone with it can create tokens for your account. Keep it
+outside the SoulSync folder (e.g. in `~/.private/`, readable only by you: `chmod 600`). As a safety net the
+repository ignores `*.p8` and `AuthKey_*` files, and `scripts/check-secrets.sh` refuses to commit them or
+anything that looks like a token.
+
+**Where the token lives:** only in your desktop keyring (the same place as the bridge token). SoulSync
+sends it only to `api.music.apple.com`, in the request header; it never writes it to `config.json`, logs,
+error messages or the server, and Settings shows only whether it is set and when it expires.
 
 ## Create the token and give it to SoulSync
 
@@ -84,3 +109,21 @@ The review shows the import result above the track breakdown. While the import i
 - **Download** stays disabled until you tick *I understand the playlist is incomplete…*. The confirmation
   repeats it, and the server refuses (HTTP 409) a confirmation that does not explicitly accept an incomplete
   playlist.
+
+## Real-world verification (once you have a token)
+
+The token path counts as verified only when, with your real long playlist:
+
+1. *Settings → Apple Music* shows the token as set, with its expiry date.
+2. Loading the playlist under *New Sync* reports **Complete: all N tracks imported**, where N is the number
+   of songs Apple Music itself shows for the playlist (e.g. in the Music app), and the track list ends at #N.
+3. The import read every page: ⌈N/100⌉ API pages (15 for 1,455 tracks), none failed, `next_offset` empty,
+   nothing *not returned* — and if Apple lists entries without song data, they appear as *unavailable*, so
+   *retrieved + unavailable = N*.
+4. Spot checks: the first track, the tracks around #300/#301 (where the public page stops) and the last track
+   match Apple Music, with ISRC codes present.
+5. Duplicates reported match the repeats in the playlist (the public page alone already shows 7 among the
+   first 300 of the playlist this was developed with).
+
+Loading a playlist only reads Apple Music. Nothing is searched on Soulseek and nothing is downloaded until
+you press *Analyze* and later confirm *Download*.

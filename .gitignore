@@ -8,6 +8,8 @@
 # --- Secrets and keys ---
 *.pem
 *.key
+*.p8
+AuthKey_*
 id_rsa*
 id_ed25519*
 soulsync_tunnel*

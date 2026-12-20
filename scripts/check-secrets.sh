@@ -16,9 +16,9 @@ SELF="scripts/check-secrets.sh"
 PERSONAL="$ROOT/local/sensitive-patterns.txt"
 
 # Generic secret patterns (extended regex)
-GENERIC='-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{40,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abpr]-[A-Za-z0-9-]{10,}|Bearer [A-Za-z0-9_-]{32,}|\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b|\bfd7a:115c:a1e0:|ssh-(ed25519|rsa) AAAA[A-Za-z0-9+/]{40,}'
+GENERIC='-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{40,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abpr]-[A-Za-z0-9-]{10,}|Bearer [A-Za-z0-9_-]{32,}|\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}\b|\bfd7a:115c:a1e0:|ssh-(ed25519|rsa) AAAA[A-Za-z0-9+/]{40,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{20,}'
 # Files that must never be committed
-BAD_FILES='\.(db|db-wal|db-shm|sqlite3?|pem|key|flac|mp3|m4a|aac|alac|ogg|opus|wav|aiff?|ape|wv|dsf|dff|mp4|mkv|webm|lrc)$|(^|/)(id_rsa|id_ed25519|soulsync_tunnel|soulsync_deploy)[^/]*$|(^|/)token$|(^|/)local/|(^|/)\.env'
+BAD_FILES='\.(db|db-wal|db-shm|sqlite3?|pem|key|p8|flac|mp3|m4a|aac|alac|ogg|opus|wav|aiff?|ape|wv|dsf|dff|mp4|mkv|webm|lrc)$|(^|/)(id_rsa|id_ed25519|soulsync_tunnel|soulsync_deploy|AuthKey_)[^/]*$|(^|/)token$|(^|/)local/|(^|/)\.env'
 
 FAILED="$(mktemp)"
 trap 'rm -f "$FAILED"' EXIT
