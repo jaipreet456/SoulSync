@@ -11,7 +11,7 @@ import time
 SUFFIX = " (remaining songs)"
 UNCONFIRMED = ("analyzing", "review")
 # What an earlier search and confirmation left on a track; the library match and playlist data stay
-OLD_RESULTS = ("pool", "pick", "searched_again", "review_skipped")
+OLD_RESULTS = ("pool", "pick", "approved", "searched_again", "review_skipped")
 
 
 def move_songs(db, job, tracks, detail):
@@ -40,5 +40,5 @@ def _open_review(db, job):
     name = job["name"] if job["name"].endswith(SUFFIX) else job["name"] + SUFFIX
     return db.insert("jobs", {
         "name": name, "source_url": job.get("source_url"), "status": "analyzing", "created": now, "updated": now,
-        "meta": {"review": True, "ceiling": meta.get("ceiling") or "best", "analysis_started": now,
+        "meta": {"ceiling": meta.get("ceiling") or "best", "analysis_started": now,
                  "follow_up_of": first}})

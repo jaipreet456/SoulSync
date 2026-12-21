@@ -243,6 +243,13 @@ def run_engine(env, seconds):
         env.service.tick()
 
 
+def confirm(env, job_id):
+    """The user's "Download" on a finished review."""
+    status, body = env.api.call("POST", f"/api/jobs/{job_id}/confirm", {})
+    assert status == 200, body
+    return body
+
+
 def test_playlist_job_end_to_end(env, monkeypatch):
     tracks = [
         {"title": "Nude", "artists": ["Radiohead"], "album": "In Rainbows", "duration_ms": 3000},
@@ -270,6 +277,9 @@ def test_playlist_job_end_to_end(env, monkeypatch):
         ("Music\\Tag Artist\\Live\\Tag Title (Live).flac", 2 * MB, {1: 12}),
         ("Music\\Tag Artist\\clip\\Tag Title.mp4", 20 * MB, {1: 12}),
     ]))
+    run_engine(env, 1)
+    assert not env.core.downloads.transfers, "nothing before the confirmation"
+    confirm(env, job_id)
     run_engine(env, 1)
     track = env.service.db.get_track(track["id"])
     assert track["state"] == "downloading"
@@ -307,6 +317,8 @@ def test_playlist_queue_timeout_moves_to_next_candidate(env):
     env.events.emit("file-search-response", search_response(track["search_token"], "other", [
         ("N\\Tag Artist\\A\\Tag Title.flac", 2 * MB, {1: 12, 4: 44100, 5: 16})], free=False, queue=5))
     run_engine(env, 1)
+    confirm(env, job_id)
+    run_engine(env, 1)
     track = env.service.db.get_track(track["id"])
     first = env.service.downloads.get(track["download_id"])
     assert first["user"] == "slow"
@@ -338,5 +350,5 @@ def test_job_survives_service_restart(env, tmp_path):
     job_id = env.api.call("POST", "/api/jobs", {"name": "Persist", "tracks": tracks})[1]["id"]
     env.service.stop()
     again = Service(env.core, env.events, data_dir=env.service.data_dir, start_api=False)
-    assert again.db.get_job(job_id)["status"] == "running"
+    assert again.db.get_job(job_id)["status"] == "analyzing"
     again.db.close()

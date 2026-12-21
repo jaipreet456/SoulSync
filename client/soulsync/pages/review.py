@@ -461,8 +461,8 @@ class ReviewView:
             chosen = track["chosen"]
             text = (f"Will be downloaded from {chosen['user']}: {chosen['label']}, "
                     f"{size_text(chosen['size'], chosen['exact'])}"
-                    f"{'' if chosen['exact'] else ' (estimated)'}. Choose another source below; the others are "
-                    "used, best first, if it fails.")
+                    f"{'' if chosen['exact'] else ' (estimated)'}. Choose another source below. If it fails, the "
+                    "ones marked as fallback are used in that order; no other source is.")
         elif category == "not_found":
             text = track.get("detail") or "No suitable source was found on Soulseek."
         elif category == "not_checked":
@@ -525,8 +525,9 @@ class ReviewView:
                               label=f"{cand['label']} · {cand['user']}")
             label.set_tooltip_text(cand["path"] + ("\n" + "; ".join(cand["flags"]) if cand["flags"] else ""))
             availability = "free slot" if cand.get("free_slot") else f"queue {cand.get('queue') or 0}"
-            extra = Gtk.Label(label=f"{size_text(cand['size'], cand['exact'])} · {availability}"
-                              + ("" if cand["allowed"] else " · above quality limit"))
+            use = ("above quality limit" if not cand["allowed"] else "not used" if cand["order"] is None
+                   else "chosen" if cand["order"] == 0 else f"fallback {cand['order']}")
+            extra = Gtk.Label(label=f"{size_text(cand['size'], cand['exact'])} · {availability} · {use}")
             extra.add_css_class("dim-label")
             line.append(mark)
             line.append(label)
@@ -610,6 +611,8 @@ class ReviewView:
         if report and not report.get("complete"):
             lines.insert(0, f"The playlist is incomplete — {report.get('message')}. Only the imported tracks "
                             "are downloaded; the rest are not part of this download.")
+        lines.append("For each song you approve the chosen source and the fallbacks listed under it. If all of them "
+                     "fail, the song is marked as failed; any other source needs a new review.")
         lines.append("Free space is checked again on the server before anything starts.")
         dialog = Adw.AlertDialog(heading="Start downloading?", body="\n\n".join(lines))
         dialog.add_response("cancel", "Not yet")

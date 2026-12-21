@@ -11,8 +11,8 @@ Terminal: existing, possible, skipped, done, failed, not_found, not_checked, can
 *not_found*: Soulseek works, nobody shares the song.  *not_checked*: Soulseek delivered nothing, so nobody knows.
 A "possible" track is downloaded only if the user chooses "Download anyway".
 
-Pre-download review (jobs created with ``review=True``)
--------------------------------------------------------
+Pre-download review (every playlist)
+------------------------------------
 Job status: analyzing ──▶ review ──confirm──▶ running ──▶ completed
                     └──────────┴──cancel──▶ cancelled (nothing was downloaded)
 While *analyzing*, tracks go through exactly the same matching, searching and
@@ -20,9 +20,13 @@ ranking as above, but a *ready* track is never started.  In *review* the user
 sees what would be downloaded and how much space it needs (``plan()``), can
 pick another candidate, set a quality ceiling, skip tracks and decide
 possible matches; ``confirm()`` re-checks the library and the free space and
-only then switches the job to *running*, where the normal download path
-(candidate fallback, per-file space guard) takes over.  Everything is stored
-in SQLite, so analysis continues while the app is closed.
+only then switches the job to *running*.  Everything is stored in SQLite, so
+analysis continues while the app is closed.
+
+A confirmed job downloads only from the sources that were listed when the user
+confirmed (``sources.py``); each download still passes the per-file space
+guard.  It never searches: a song that needs a new search is moved to a
+follow-up review (``followup.py``).
 
 The library check covers every drive, whatever the download destination is.
 A track that is already being searched for or downloaded (by another playlist
@@ -36,6 +40,7 @@ import time
 from . import audio
 from . import downloads as dl
 from . import followup
+from . import sources
 from . import textmatch
 from .searchhealth import PAUSE, STOP, SearchHealth
 from .util import guard, log
@@ -46,7 +51,6 @@ ANALYZING, REVIEW = "analyzing", "review"
 PRE_DOWNLOAD = {ANALYZING, REVIEW}
 UNANALYZED = {"new", "missing", "searching"}
 MATCH_BUDGET_S = 0.05  # library checks per engine tick (Nicotine+'s main thread); the rest wait for the next tick
-TIER_KEEP = 2        # best candidates kept per quality level beyond max_candidates (quality ceiling)
 TRACK_META = ("apple_id", "isrc", "artwork", "track_number", "disc_number", "explicit", "position", "duplicate_of",
               "duplicate_kind")
 IMPORT_FIELDS = {"source": str, "complete": bool, "reported_total": int, "at_least": int, "retrieved": int,
@@ -83,38 +87,6 @@ def track_identity(title, artists):
     base, strong, soft = textmatch.parse_title(title or "")
     primary = (artists or [""])[0] if artists else ""
     return textmatch.norm(base), strong, soft, textmatch.norm(primary)
-MAX_PER_USER = 2
-
-
-def arrange_candidates(pool, ceiling=None, pick=None, limit=5):
-    """The candidates a track will be downloaded from, in order (the download engine tries them in turn).
-
-    *pool* is in ranking order.  Only candidates at or below the quality
-    *ceiling* are used; the user's *pick* goes first and the rest keep their
-    ranking order as fallbacks.
-    """
-    allowed = [cand for cand in pool if audio.within_ceiling(cand.get("quality"), ceiling)]
-    if pick:
-        chosen = [cand for cand in allowed if cand["user"] == pick.get("user") and cand["path"] == pick.get("path")]
-        allowed = chosen + [cand for cand in allowed if cand not in chosen]
-    return allowed[:max(1, int(limit))]
-
-
-def _candidate_view(cand, index, duration_ms, ceiling):
-    size, exact = audio.candidate_size(cand, duration_ms)
-    quality = cand.get("quality") or {}
-    return {"index": index, "user": cand["user"], "path": cand["path"], "label": cand.get("label"),
-            "kind": quality.get("kind"), "flags": quality.get("flags") or [], "score": cand.get("score"),
-            "reasons": cand.get("reasons") or [], "free_slot": cand.get("free_slot"), "queue": cand.get("queue"),
-            "size": size, "exact": exact, "allowed": audio.within_ceiling(quality, ceiling)}
-
-
-def _largest(track):
-    """Size of the largest source a track may be downloaded from (0 if unknown)."""
-    sizes = [audio.candidate_size(cand, track.get("duration_ms"))[0] for cand in track.get("candidates") or []]
-    return max((size for size in sizes if size), default=0)
-
-
 def _identity(row):
     """track_identity() of a light row from ``db.job_track_states``."""
     try:
@@ -160,18 +132,16 @@ class PlaylistEngine:
 
     # Job management (any thread; DB is thread-safe) #
 
-    def create_job(self, name, source_url, tracks, meta=None, review=False):
-        """New playlist job.  With *review* nothing is downloaded until ``confirm()``."""
+    def create_job(self, name, source_url, tracks, meta=None):
+        """New playlist job.  Nothing is downloaded until ``confirm()``."""
         if not tracks:
             raise ValueError("Playlist has no tracks")
         now = time.time()
-        meta = dict(meta or {})
-        if review:
-            meta.update(review=True, ceiling="best", analysis_started=now)
+        meta = dict(meta or {}, ceiling="best", analysis_started=now)
         if "import" in meta:
             meta["import"] = clean_import(meta["import"])
         job_id = self.db.insert("jobs", {"name": name or "Playlist", "source_url": source_url,
-                                         "status": ANALYZING if review else "running",
+                                         "status": ANALYZING,
                                          "meta": meta, "created": now, "updated": now})
         added, without_title = self._insert_tracks(job_id, tracks, 0, now)
         if without_title:
@@ -274,8 +244,8 @@ class PlaylistEngine:
                         "state": "missing", "detail": "Retrying", "query_index": 0, "candidates": [],
                         "cand_index": 0, "attempts": 0, "download_id": None})
             # During review, searching again is part of the analysis: still nothing is downloaded.  A cancelled
-            # review job is restarted as a new analysis, so it is reviewed and confirmed again before downloading.
-            again = job["status"] in PRE_DOWNLOAD or (job["status"] == "cancelled" and (job.get("meta") or {}).get("review"))
+            # job is restarted as a new analysis, so it is reviewed and confirmed again before downloading.
+            again = job["status"] in PRE_DOWNLOAD or job["status"] == "cancelled"
             self.db.update("jobs", job_id, {"status": ANALYZING if again else "running"})
         elif action == "delete":
             if job["status"] not in ("cancelled", "completed"):
@@ -403,7 +373,7 @@ class PlaylistEngine:
 
     def _update_candidates(self, track, meta, job, state=None):
         settings = self._get_settings()
-        candidates = arrange_candidates(meta.get("pool") or [], (job.get("meta") or {}).get("ceiling"),
+        candidates = sources.arrange_candidates(meta.get("pool") or [], (job.get("meta") or {}).get("ceiling"),
                                         meta.get("pick"), int(settings["max_candidates"]))
         values = {"meta": meta, "candidates": candidates, "cand_index": 0,
                   "detail": (f"{len(candidates)} candidate(s); chosen: {candidates[0]['label']}" if candidates
@@ -413,19 +383,22 @@ class PlaylistEngine:
         self.db.update("job_tracks", track["id"], values)
 
     def arrived_since_analysis(self, job_id):
-        """Ids of tracks to download that are now in the library (e.g. via another playlist).
+        """Songs to download that are now in the library (e.g. via another playlist): track id -> match.
 
         Read-only and safe on any thread: the API runs it before ``confirm()`` so
         that Nicotine+'s main thread doesn't spend time on library checks.
         """
         settings = self._get_settings()
-        return {row["id"] for row in self.db.job_track_states(job_id) if row["state"] == "ready"
-                for track in [self.db.get_track(row["id"])]
-                if not (track.get("meta") or {}).get("force")
-                and self.library.match(self._wanted(track), settings["duration_tolerance_s"])["status"] != "missing"}
+        matches = {track["id"]: self.library.match(self._wanted(track), settings["duration_tolerance_s"])
+                   for track in self.db.job_tracks(job_id)
+                   if track["state"] == "ready" and not (track.get("meta") or {}).get("force")}
+        return {track_id: match for track_id, match in matches.items() if match["status"] != "missing"}
 
-    def confirm(self, job_id, accept_incomplete=False, arrived=None):
+    def confirm(self, job_id, arrived, accept_incomplete=False):
         """The user's "Download": re-check library and space, then let the job download.
+
+        *arrived*: from ``arrived_since_analysis()``.  Approves, for each song,
+        the sources listed now and no others.
 
         Raises ValueError (nothing changes except tracks that arrived in the
         library meanwhile) if the downloads would break the free-space reserve,
@@ -442,19 +415,15 @@ class PlaylistEngine:
         if report is not None and not report.get("complete") and not accept_incomplete:
             raise ValueError(incomplete_message(report) + " Retrieve the missing tracks first, or confirm that you "
                              "want to download from the incomplete playlist.")
-        settings = self._get_settings()
-        if arrived is None:
-            arrived = self.arrived_since_analysis(job_id)
+        approved = []
         for track in self.db.job_tracks(job_id):
             if track["state"] != "ready":
                 continue
-            if track["id"] in arrived and not (track.get("meta") or {}).get("force"):
-                # Arrived in the library since the analysis (e.g. via another playlist)?  Checked again here, so
-                # a track is only taken out of the downloads while it really is in the library.
-                if self.library.match(self._wanted(track), settings["duration_tolerance_s"])["status"] != "missing":
-                    self._match(track, settings)
-                    continue
-            if not track.get("candidates"):
+            if track["id"] in arrived:
+                self._apply_match(track, arrived[track["id"]])
+            elif track.get("candidates"):
+                approved.append(track)
+            else:
                 self.db.update("job_tracks", track["id"], {"state": "not_found",
                                                            "detail": "No source at or below the chosen quality"})
         plan = self.plan(job_id, include_tracks=False)
@@ -465,7 +434,11 @@ class PlaylistEngine:
                     confirmed_max_bytes=plan["size"]["max_total"])
         if report is not None and not report.get("complete"):
             meta["accepted_incomplete_import"] = {"at": time.time(), "message": incomplete_message(report)}
-        self.db.update("jobs", job_id, {"status": "running", "meta": meta})
+        with self.db.transaction():
+            for track in approved:
+                self.db.update("job_tracks", track["id"], {
+                    "meta": dict(track.get("meta") or {}, approved=sources.approval(track))})
+            self.db.update("jobs", job_id, {"status": "running", "meta": meta})
         log("Playlist job %s confirmed: %d track(s), about %.1f GB", job_id, plan["counts"]["download"],
             plan["size"]["total"] / 1024 ** 3, to_nicotine=True)
         return plan
@@ -499,6 +472,8 @@ class PlaylistEngine:
 
         match_until = time.monotonic() + MATCH_BUDGET_S
         for job in running:
+            if job["status"] == "running":
+                self._review_new_searches(job, all_states[job["id"]])
             for row in all_states[job["id"]]:
                 state = row["state"]
                 if state == "new":
@@ -545,6 +520,16 @@ class PlaylistEngine:
                 self.db.update("jobs", job["id"], {"status": "completed"})
                 log("Playlist job %s completed", job["id"], to_nicotine=True)
 
+    def _review_new_searches(self, job, rows):
+        """A confirmed job never searches (it can still have such songs from before this rule)."""
+        songs = [row for row in rows if row["state"] in UNANALYZED]
+        if songs:
+            for row in songs:
+                if row.get("search_token"):
+                    self.searches.stop_main_thread(row["search_token"])
+            self._to_follow_up(job, [self.db.get_track(row["id"]) for row in songs], "Needs a new search")
+            rows[:] = [row for row in rows if row not in songs]
+
     def _wanted(self, track):
         meta = track.get("meta") or {}
         return {"title": track["title"], "artists": track["artists"] or [], "album": track.get("album"),
@@ -572,7 +557,9 @@ class PlaylistEngine:
 
     def _match(self, track, settings):
         """Check the library (all drives). Returns the new state."""
-        result = self.library.match(self._wanted(track), settings["duration_tolerance_s"])
+        return self._apply_match(track, self.library.match(self._wanted(track), settings["duration_tolerance_s"]))
+
+    def _apply_match(self, track, result):
         entry = result["entry"]
         meta = dict(track.get("meta") or {})
         if entry is not None:
@@ -656,7 +643,7 @@ class PlaylistEngine:
         if elapsed < settings["search_wait_s"]:
             return False
 
-        pool = self._rank(track, session.results, settings)
+        pool = sources.rank(self.db, self._wanted(track), session.results, settings)
         self.searches.stop_main_thread(token)
         queries = track_queries(self._wanted(track))
         next_query = (track.get("query_index") or 0) + 1
@@ -664,7 +651,7 @@ class PlaylistEngine:
         meta = dict(track.get("meta") or {})
         meta.pop("pick", None)
         meta["pool"] = pool
-        candidates = arrange_candidates(pool, (job.get("meta") or {}).get("ceiling"), None,
+        candidates = sources.arrange_candidates(pool, (job.get("meta") or {}).get("ceiling"), None,
                                         int(settings["max_candidates"]))
 
         if candidates:
@@ -697,7 +684,7 @@ class PlaylistEngine:
         songs, outage = self.health.answered(query)
         if not songs and not outage:
             return
-        tracks = [track for track in self._tracks_in(songs, ("running", ANALYZING)) if track["state"] == "not_checked"]
+        tracks = [track for track in self._tracks_in(songs, (ANALYZING,)) if track["state"] == "not_checked"]
         if outage:
             # Their searches said nothing.  One more each: a song nobody shares must not start this over for ever.
             again = [track for track in tracks if not (track.get("meta") or {}).get("searched_again")]
@@ -713,7 +700,7 @@ class PlaylistEngine:
         if verdict is None:
             return
         # Nothing of this run says anything about the songs, also not about those of a finished analysis
-        for track in self._tracks_in(self.health.songs, ("running", ANALYZING, REVIEW)):
+        for track in self._tracks_in(self.health.songs, PRE_DOWNLOAD):
             if track["state"] in ("missing", "not_found", "not_checked"):
                 self._not_checked(track)
         if verdict == PAUSE:
@@ -721,7 +708,7 @@ class PlaylistEngine:
         elif verdict == STOP:
             stopped = 0
             for job in self.db.jobs():
-                if job["status"] in ("running", ANALYZING):
+                if job["status"] == ANALYZING:
                     for row in self.db.job_track_states(job["id"]):
                         if row["state"] == "missing":
                             self._not_checked(row)
@@ -752,56 +739,17 @@ class PlaylistEngine:
             self.db.update("job_tracks", track["id"], {"state": "missing", "query_index": 0, "meta": meta,
                                                        "detail": detail})
 
-    def _rank(self, track, results, settings):
-        wanted = self._wanted(track)
-        bad_users = self.db.blocked_users()
-        scored = []
-        seen = set()
-        for result in results:
-            key = (result["user"], result["path"])
-            if key in seen or self.db.is_blocked(*key):
-                continue
-            seen.add(key)
-            score, reasons = audio.match_candidate(wanted, result, settings)
-            if score is None:
-                continue
-            if result["user"] in bad_users:
-                score -= 40 * bad_users[result["user"]]
-            scored.append((score, result, reasons))
-
-        scored.sort(key=lambda item: item[0], reverse=True)
-        per_user = {}
-        per_kind = {}
-        candidates = []
-        limit = int(settings["max_candidates"])
-        for score, result, reasons in scored:
-            if per_user.get(result["user"], 0) >= MAX_PER_USER:
-                continue
-            kind = result["quality"].get("kind")
-            # The best `limit` overall (as always), plus the best few of every other quality level, so a
-            # quality ceiling chosen in review has candidates without searching again
-            if len(candidates) >= limit and per_kind.get(kind, 0) >= TIER_KEEP:
-                continue
-            per_user[result["user"]] = per_user.get(result["user"], 0) + 1
-            per_kind[kind] = per_kind.get(kind, 0) + 1
-            candidates.append({
-                "user": result["user"], "path": result["path"], "size": result["size"], "attrs": result["attrs"],
-                "quality": result["quality"], "label": result["quality"]["label"], "score": round(score, 1),
-                "reasons": reasons, "free_slot": result["free_slot"], "queue": result["queue"],
-            })
-            if len(candidates) >= limit + TIER_KEEP * len(audio.QUALITY_RANK):
-                break
-        return candidates
-
     def _start_download(self, track, settings):
-        candidates = track.get("candidates") or []
-        index = track.get("cand_index") or 0
-        while index < len(candidates) and self.db.is_blocked(candidates[index]["user"], candidates[index]["path"]):
-            index += 1
-        if index >= len(candidates):
-            self._next_or_fail(track, "All candidates failed")
+        if "approved" not in (track.get("meta") or {}):
+            # Confirmed before the approved sources were recorded: nobody knows which ones the user saw
+            self._to_follow_up(self.db.get_job(track["job_id"]), [track], "Its sources need your confirmation")
+            return False
+        index = sources.next_approved(self.db, track)
+        if index is None:
+            self._fail(track, "no approved source is left")
             return False
 
+        candidates = track["candidates"]
         cand = candidates[index]
         artists = track["artists"] or []
         meta = {"artist": artists[0] if artists else None, "artists": artists,
@@ -819,7 +767,7 @@ class PlaylistEngine:
         self.db.update("job_tracks", track["id"], {
             "state": "downloading", "cand_index": index, "download_id": record["id"],
             "attempts": (track.get("attempts") or 0) + 1,
-            "detail": f"Downloading {cand['label']} from {cand['user']} (candidate {index + 1}/{len(candidates)})"})
+            "detail": f"Downloading {cand['label']} from {cand['user']} (source {index + 1} of {len(candidates)})"})
         return True
 
     def _check_download(self, track, settings):
@@ -849,18 +797,11 @@ class PlaylistEngine:
                 "state": "ready", "cand_index": next_index, "download_id": None,
                 "detail": f"Previous source failed ({reason}); trying next"})
         else:
-            self._next_or_fail(track, reason)
+            self._fail(track, reason)
 
-    def _next_or_fail(self, track, reason):
-        queries = track_queries(self._wanted(track))
-        next_query = (track.get("query_index") or 0) + 1
-        if next_query < len(queries):
-            self.db.update("job_tracks", track["id"], {
-                "state": "missing", "query_index": next_query, "candidates": [], "cand_index": 0,
-                "download_id": None, "detail": f"{reason}; trying another search"})
-        else:
-            self.db.update("job_tracks", track["id"], {"state": "failed", "download_id": None,
-                                                       "detail": f"Failed: {reason}"})
+    def _fail(self, track, reason):
+        self.db.update("job_tracks", track["id"], {"state": "failed", "download_id": None,
+                                                   "detail": f"Failed: {reason}"})
 
     # Pre-download review #
 
@@ -872,14 +813,12 @@ class PlaylistEngine:
             raise KeyError("No such track")
         ceiling = (job.get("meta") or {}).get("ceiling") or "best"
         pool = (track.get("meta") or {}).get("pool") or [] if track["state"] == "ready" else []
-        candidates = track.get("candidates") or []
-        chosen = None
-        if candidates:
-            chosen = next((i for i, cand in enumerate(pool) if cand["user"] == candidates[0]["user"]
-                           and cand["path"] == candidates[0]["path"]), None)
+        listed = {(cand["user"], cand["path"]): order for order, cand in enumerate(track.get("candidates") or [])}
+        chosen = next((index for index, cand in enumerate(pool) if listed.get((cand["user"], cand["path"])) == 0), None)
         return {"track_id": track_id, "chosen": chosen,
-                "pool": [_candidate_view(cand, index, track.get("duration_ms"), ceiling)
-                         for index, cand in enumerate(pool)]}
+                # "order": 0 for the chosen source, 1... for the fallbacks, None if the download won't use it
+                "pool": [dict(sources.view(cand, index, track.get("duration_ms"), ceiling), order=listed.get(
+                    (cand["user"], cand["path"]))) for index, cand in enumerate(pool)]}
 
     def plan(self, job_id, include_tracks=True):
         """Everything the review screen shows: progress, track breakdown, download size and free space.
@@ -928,13 +867,13 @@ class PlaylistEngine:
 
             if category == "download":
                 candidates = track["candidates"]
-                chosen = _candidate_view(candidates[0], None, track.get("duration_ms"), ceiling)
+                chosen = sources.view(candidates[0], None, track.get("duration_ms"), ceiling)
                 if chosen["size"] is None:
                     size["unknown_tracks"] += 1
                 else:
                     size["exact" if chosen["exact"] else "estimated"] += chosen["size"]
                     size["exact_tracks" if chosen["exact"] else "estimated_tracks"] += 1
-                largest = _largest(track)
+                largest = sources.largest(track)
                 size["max_total"] += largest
                 per_track_max.append(largest)
 
@@ -957,7 +896,7 @@ class PlaylistEngine:
 
         size["total"] = size["exact"] + size["estimated"]
         # Songs other confirmed playlists still have to download: promised, but not yet known to the space guard
-        promised = sum(_largest(track) for track in self.db.waiting_to_download(except_job=job_id))
+        promised = sum(sources.largest(track) for track in self.db.waiting_to_download(except_job=job_id))
         parallel = max(1, int(settings["max_parallel_downloads"]))
         in_flight = sum(sorted(per_track_max, reverse=True)[:parallel])
         analysed = counts["total"] - counts["pending"]

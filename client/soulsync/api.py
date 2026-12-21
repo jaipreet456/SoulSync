@@ -164,10 +164,10 @@ class BridgeApi:
     def jobs(self):
         return self.get("/api/jobs")
 
-    def create_job(self, name, source_url, tracks, meta=None, review=False):
-        """With *review* the server only analyses the playlist; nothing is downloaded until job_confirm()."""
+    def create_job(self, name, source_url, tracks, meta=None):
+        """The server analyses the playlist; nothing is downloaded until job_confirm()."""
         return self.post("/api/jobs", {"name": name, "source_url": source_url, "tracks": tracks,
-                                       "meta": meta or {}, "review": bool(review)})
+                                       "meta": meta or {}})
 
     def job(self, job_id):
         return self.get(f"/api/jobs/{job_id}")

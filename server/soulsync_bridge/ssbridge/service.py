@@ -412,8 +412,9 @@ class Service:
                 "engine_message": self.engine.message}
 
     def r_jobs_create(self, body, **_):
+        """Every playlist is reviewed first; nothing is downloaded until it is confirmed."""
         job_id = self.engine.create_job(body.get("name"), body.get("source_url"), body.get("tracks") or [],
-                                        meta=body.get("meta") or {}, review=bool(body.get("review")))
+                                        meta=body.get("meta") or {})
         return self.engine.public_job(self.db.get_job(job_id), include_tracks=True)
 
     def r_job(self, params, **_):
@@ -461,7 +462,7 @@ class Service:
         try:
             job_id = int(params["id"])
             arrived = self.engine.arrived_since_analysis(job_id)      # library checks here, not on the main thread
-            self.main.call(self.engine.confirm, job_id, bool((body or {}).get("accept_incomplete")), arrived,
+            self.main.call(self.engine.confirm, job_id, arrived, bool((body or {}).get("accept_incomplete")),
                            timeout=30)
         except KeyError as error:
             raise ApiError(404, "Job not found") from error

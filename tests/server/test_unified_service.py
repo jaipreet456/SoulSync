@@ -10,7 +10,7 @@ from pynicotine.transfers import TransferStatus
 from ssbridge import downloads as dl
 from ssbridge.paths import MARKER_NAME
 from ssbridge.service import Service
-from test_service import Client, free_port, run_engine, wait_for
+from test_service import confirm, Client, free_port, run_engine, wait_for
 
 MB = 1024 * 1024
 
@@ -76,7 +76,7 @@ def test_playlist_track_on_ssd_is_already_in_library_without_any_download(two):
     track = job["tracks"][0]
     assert track["state"] == "existing" and track["detail"] == "Already in library · SSD"
     assert track["meta"]["match"]["path"].endswith("Supermarket Flowers.flac")
-    assert job["status"] == "completed"
+    assert job["status"] == "review"
     assert not two.core.search.allowed and not two.core.downloads.transfers
     assert two.api.call("GET", "/api/downloads")[1]["downloads"] == []
     assert sorted(os.listdir(two.dest)) == [MARKER_NAME]
@@ -90,14 +90,14 @@ def test_possible_match_waits_for_the_users_decision(two):
     job = two.api.call("GET", f"/api/jobs/{job_id}")[1]
     states = [(t["state"], t["detail"].split(":")[0]) for t in job["tracks"]]
     assert states == [("possible", "Possible match · SSD"), ("existing", "Already in library · SSD")]
-    assert job["status"] == "completed" and job["counts"]["possible"] == 1
+    assert job["status"] == "review" and job["counts"]["possible"] == 1
     assert not two.core.search.allowed, "a possible match is never downloaded automatically"
 
     possible = job["tracks"][0]["id"]
     status, job = two.api.call("POST", f"/api/jobs/{job_id}/tracks/{possible}/action", {"action": "have"})
     assert status == 200 and job["tracks"][0]["state"] == "existing"
     status, job = two.api.call("POST", f"/api/jobs/{job_id}/tracks/{possible}/action", {"action": "download"})
-    assert job["status"] == "running" and job["tracks"][0]["state"] == "missing"
+    assert job["status"] == "analyzing" and job["tracks"][0]["state"] == "missing"
     run_engine(two, 1)
     track = two.service.db.get_track(possible)
     assert track["state"] == "searching", "'Download anyway' skips the library check"
@@ -117,6 +117,10 @@ def test_same_track_in_two_playlists_is_searched_once(two):
     path = "Music\\New Artist\\New Album\\New Song.flac"
     two.events.emit("file-search-response", search_response(searching["search_token"], "peer", [
         (path, 2 * MB, {1: 12, 4: 44100, 5: 16})]))
+    two.service.db.update("job_tracks", searching["id"], {"search_started": 0})
+    two.service.engine._last_auto_search = float("inf")         # the other playlist doesn't get to search yet
+    two.service.tick()
+    confirm(two, first)
     run_engine(two, 2)
     downloading = two.service.db.job_tracks(first)[0]
     assert downloading["state"] == "downloading"

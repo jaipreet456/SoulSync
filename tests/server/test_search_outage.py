@@ -7,7 +7,7 @@ from ssbridge import searchhealth
 from ssbridge.searchhealth import PAUSE, PAUSES_S, STOP, SearchHealth
 from ssbridge.service import Service
 from test_resilience import MB, NEW_SONGS, answer, big, create, searching_tracks, states  # noqa: F401  pylint: disable=unused-import
-from test_service import run_engine
+from test_service import confirm, run_engine
 
 
 class Clock:
@@ -341,12 +341,6 @@ def test_found_songs_can_be_downloaded_without_the_rest(env):
 
 
 # ... and after it: a follow-up review #
-
-def confirm(env, job):
-    status, body = env.api.call("POST", f"/api/jobs/{job}/confirm", {})
-    assert status == 200, body
-    return body
-
 
 def test_remaining_songs_of_a_confirmed_playlist_get_their_own_review(env):
     job = review_after_outage(env)

@@ -7,7 +7,7 @@ import pytest
 from drives import FakeProbe
 from fakes import FakeCore, FakeEvents, search_response
 from ssbridge import downloads as dl
-from ssbridge import jobs as jobs_module
+from ssbridge import sources
 from ssbridge.paths import MARKER_NAME
 from ssbridge.service import Service
 from test_service import run_engine
@@ -215,13 +215,6 @@ def test_retrying_a_cancelled_review_job_analyses_again(two):
     nothing_downloaded(two)
 
 
-def test_retrying_a_cancelled_job_without_review_still_restarts_it(two):
-    status, job = two.api.call("POST", "/api/jobs", {"name": "Plain", "tracks": PLAYLIST[:1]})
-    two.api.call("POST", f"/api/jobs/{job['id']}/action", {"action": "cancel"})
-    status, job = two.api.call("POST", f"/api/jobs/{job['id']}/action", {"action": "retry_failed"})
-    assert status == 200 and job["status"] == "running"
-
-
 def test_review_decisions_skip_include_and_possible_match(two):
     job_id = analyse(two)
     tracks = by_title(plan(two, job_id))
@@ -280,14 +273,10 @@ def test_incomplete_folder_on_another_drive_needs_only_parallel_downloads(two, m
     assert not space["ok"] and "incomplete-downloads folder" in space["problems"][0]
 
 
-def test_jobs_without_review_still_start_downloading(two):
-    status, job = two.api.call("POST", "/api/jobs", {"name": "Old", "tracks": PLAYLIST[1:2]})
-    assert job["status"] == "running"
-    two.service.tick()
-    track = searching(two, "New Song")
-    two.events.emit("file-search-response", search_response(track["search_token"], "cd", [CD]))
-    run_engine(two, 2)
-    assert two.service.db.get_track(track["id"])["state"] == "downloading"
+def test_every_playlist_is_reviewed_whatever_the_request_says(two):
+    for review in ({}, {"review": False}, {"review": True}):
+        status, job = two.api.call("POST", "/api/jobs", dict({"name": "Old", "tracks": PLAYLIST[1:2]}, **review))
+        assert status == 200 and job["status"] == "analyzing"
 
 
 def test_arrange_candidates():
@@ -295,7 +284,7 @@ def test_arrange_candidates():
             {"user": "b", "path": "2", "quality": {"kind": "hires"}},
             {"user": "c", "path": "3", "quality": {"kind": "lossless"}},
             {"user": "d", "path": "4", "quality": {"kind": "lossy"}}]
-    arrange = jobs_module.arrange_candidates
+    arrange = sources.arrange_candidates
     assert [c["user"] for c in arrange(pool)] == ["a", "b", "c", "d"]
     assert [c["user"] for c in arrange(pool, "lossless")] == ["c", "d"]
     assert [c["user"] for c in arrange(pool, "best", {"user": "c", "path": "3"}, 3)] == ["c", "a", "b"]

@@ -25,7 +25,7 @@ from ssbridge import downloads as dl
 from ssbridge import jobs as jobs_module
 from ssbridge.api import ApiServer
 from ssbridge.service import Service
-from test_service import Client, free_port, run_engine
+from test_service import Client, confirm, free_port, run_engine
 
 MB = 1024 * 1024
 GB = 1024 ** 3
@@ -73,8 +73,8 @@ def states(env, job_id):
     return {state: sum(1 for track in tracks if track["state"] == state) for state in {t["state"] for t in tracks}}
 
 
-def create(env, tracks, review=True):
-    status, job = env.api.call("POST", "/api/jobs", {"name": "Big", "tracks": tracks, "review": review})
+def create(env, tracks):
+    status, job = env.api.call("POST", "/api/jobs", {"name": "Big", "tracks": tracks})
     assert status == 200
     return job["id"]
 
@@ -142,9 +142,11 @@ def test_cancel_during_searching_stops_the_search_and_ignores_late_results(big):
 
 
 def test_cancel_with_a_download_in_progress_stops_the_transfer(big):
-    job_id = create(big, NEW_SONGS[:1], review=False)
+    job_id = create(big, NEW_SONGS[:1])
     big.service.tick()
     answer(big, searching_tracks(big)[0])
+    run_engine(big, 1)
+    confirm(big, job_id)
     run_engine(big, 1)
     assert big.core.downloads.transfers, "a transfer was queued in Nicotine+"
     status, body = big.api.call("POST", f"/api/jobs/{job_id}/action", {"action": "cancel"})
@@ -174,12 +176,15 @@ def test_cancel_after_a_lost_search(big):
 
 
 def test_cancel_leaves_other_playlists_alone_and_waits_for_a_file_being_finished(big):
-    jobs = [create(big, [song], review=False) for song in NEW_SONGS[:2]]
+    jobs = [create(big, [song]) for song in NEW_SONGS[:2]]
     for _ in range(4):
         big.service.tick()
         for track in searching_tracks(big):
             answer(big, track)
         run_engine(big, 1)
+    for job_id in jobs:
+        confirm(big, job_id)
+    run_engine(big, 1)
     records = {job: big.service.db.job_downloads(job, dl.ACTIVE) for job in jobs}
     assert [len(found) for found in records.values()] == [1, 1]
     mine = big.service.downloads.active[records[jobs[0]][0]["id"]]

@@ -60,9 +60,9 @@ def test_client_methods_match_server_routes(bridge):
     assert api.jobs()["jobs"]
     track_id = api.job(job["id"])["tracks"][0]["id"]
     assert api.job_track_action(job["id"], track_id, "have")["tracks"][0]["state"] == "existing"
-    assert api.job_action(job["id"], "pause")["status"] in ("paused", "completed")
+    assert api.job_action(job["id"], "cancel")["cancel"] == {"downloading": 0, "complete": True}
     # Pre-download review
-    review = api.create_job("Review", "https://x", [{"title": "Song", "artists": ["A"]}], review=True)
+    review = api.create_job("Review", "https://x", [{"title": "Song", "artists": ["A"]}])
     assert review["status"] == "analyzing"
     plan = api.job_review(review["id"])
     assert plan["counts"]["total"] == 1 and "space" in plan and "size" in plan
@@ -80,7 +80,7 @@ def test_client_methods_match_server_routes(bridge):
     partial = {"source": "page", "complete": False, "at_least": 301, "retrieved": 1, "message": "Incomplete"}
     incomplete = api.create_job("Partial", "https://x", [track_payload({"title": "Song", "artists": ["A"],
                                                                         "apple_id": "1", "position": 1})],
-                                {"import": partial}, review=True)
+                                {"import": partial})
     assert api.job_review(incomplete["id"])["import"]["complete"] is False
     added = api.job_add_tracks(incomplete["id"], [track_payload({"title": "Song", "artists": ["A"], "apple_id": "1",
                                                                  "position": 1}),

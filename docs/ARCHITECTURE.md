@@ -45,7 +45,10 @@ SoulSync has two parts: a **Nicotine+ plugin** ("SoulSync Bridge") on the machin
 | `ssbridge/nicotine.py` | The only module that calls Nicotine+ internals: search, enqueue, abort, retry, clear and status mapping. |
 | `ssbridge/searches.py` | Searches are **not** registered in `core.search.searches`, so no hidden tabs or history appear in the Nicotine+ GUI. Results are filtered (no video) and quality-classified. |
 | `ssbridge/downloads.py` | SoulSync's own download records, staging under `<dest>/.incoming/<id>`, verification, moving into `Artist/Album/`, the free-space guard, timeouts and the blocklist. |
-| `ssbridge/jobs.py` | Playlist automation: match the library, search, rank, try candidates one by one, and fall back to the next on failure. |
+| `ssbridge/jobs.py` | Playlist automation: match the library, search, wait for the review, download from the approved sources. |
+| `ssbridge/sources.py` | The sources of a song: ranking, order, and which ones the user approved. |
+| `ssbridge/searchhealth.py` | Tells a Soulseek outage from songs nobody shares. |
+| `ssbridge/followup.py` | Follow-up reviews for songs of a confirmed playlist that need a new search. |
 | `ssbridge/audio.py` | Format classification, quality tiers and candidate matching. |
 | `ssbridge/verify.py` | Post-download analysis (see §5). |
 | `ssbridge/library.py` | `LibraryIndex`: one read-only index of every library folder on every drive (see §4a), and library matching. |
@@ -136,7 +139,9 @@ The report travels with the job (`meta.import`, reduced to known fields; a repor
 
 ## 6. Playlist jobs: review, then download
 
-Jobs created by the app use **pre-download review** (`POST /api/jobs` with `review: true`); without it a job starts downloading as soon as it has a candidate, as before.
+Every playlist job starts with a **pre-download review**; there is no mode without one.
+
+**Approved sources.** `confirm` stores each song's listed sources (the chosen one and its fallbacks, at most `max_candidates`) as `meta.approved`. `sources.next_approved()`, called just before each download, picks the next source that is on this list and not blocklisted; there is no other way to start a playlist download. A confirmed job never searches: when no approved source is left the song is `failed`. A song that needs a new search moves to a follow-up review; so does a song confirmed by an older bridge, which recorded no list. In a song's candidate list (`GET …/candidates`), `order` is 0 for the chosen source, 1, 2, … for the fallbacks and `null` for sources that won't be used.
 
 Job status: `analyzing → review → (confirm) running → completed`, or `cancelled` from any of them. While *analyzing*, tracks go through the normal matching, searching and ranking (same code, same one-search-at-a-time pacing) but a *ready* track is never started. When no track is left to analyse the job is *review*.
 
@@ -144,7 +149,7 @@ Job status: `analyzing → review → (confirm) running → completed`, or `canc
 
 **Sizes** (`plan()` → `GET /api/jobs/<id>/review`). A candidate's size is *exact* when the source reported it (the file Nicotine+ will fetch); otherwise it is estimated from the length (the source's, else Apple's) and the format (PCM rate × depth × channels × 0.6 for FLAC/ALAC, ×1 for WAV/AIFF; DSD rate × 2 bits; lossy bitrate). `total` uses each track's chosen source; `max_total` uses each track's largest fallback.
 
-**Confirm** (`POST /api/jobs/<id>/confirm`, on the Nicotine+ main thread): every *ready* track is matched against the library again (tracks that arrived meanwhile are not downloaded — the check of all tracks runs first on the API thread, and only those that arrived are re-checked on the main thread); tracks without a source under the quality limit become *not found*; then `DownloadManager.plan_space(max_total, in_flight)` must pass, otherwise HTTP 409 with the reason and nothing changes. It reads free space fresh: destination free − space still owed to running downloads − `max_total` ≥ the reserve; if Nicotine+'s incomplete folder is on another filesystem, its free space must also hold the largest files that download at the same time (`max_parallel_downloads`). The per-file guard (§4.6) stays in force afterwards.
+**Confirm** (`POST /api/jobs/<id>/confirm`, on the Nicotine+ main thread): every *ready* track is matched against the library again (tracks that arrived meanwhile are not downloaded; the check runs on the API thread, so the main thread only stores the result); tracks without a source under the quality limit become *not found*; then `DownloadManager.plan_space(max_total, in_flight)` must pass, otherwise HTTP 409 with the reason and nothing changes. It reads free space fresh: destination free − space still owed to running downloads − `max_total` ≥ the reserve; if Nicotine+'s incomplete folder is on another filesystem, its free space must also hold the largest files that download at the same time (`max_parallel_downloads`). The per-file guard (§4.6) stays in force afterwards.
 
 **Incomplete imports.** `confirm` refuses (409) when `meta.import.complete` is false unless the request carries `accept_incomplete: true` (the app sends it only after the user ticked the acknowledgement; it is recorded as `meta.accepted_incomplete_import`). `POST /api/jobs/<id>/tracks` adds tracks to a job under review — the app sends the whole re-imported playlist; entries already present are recognised by Apple ID (or title and artists), counting repeats — and puts the job back into *analyzing*.
 

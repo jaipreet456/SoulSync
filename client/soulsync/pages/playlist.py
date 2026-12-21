@@ -367,12 +367,12 @@ class PlaylistPage(Page):
             self.toast(f"Could not start the analysis: {error}")
 
         def create(api):
-            # An older bridge would ignore "review" and start downloading straight away: refuse instead
+            # An older bridge would start downloading without a review: refuse instead
             bridge = api.ping().get("api") or 0
             if bridge < API_VERSION:
                 raise ApiError(426, "The SoulSync Bridge on the server is older than this app and can't do a "
                                     "pre-download review. Update the bridge first; nothing was started.")
-            return api.create_job(playlist["name"], playlist.get("url"), tracks, meta, review=True)
+            return api.create_job(playlist["name"], playlist.get("url"), tracks, meta)
 
         self.call(create, done, failed)
 
