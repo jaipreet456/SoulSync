@@ -10,6 +10,7 @@ Optionally against your own data, which stays local:
 Examples:
   python3 scripts/bench_match.py
   python3 scripts/bench_match.py --tracks 300,1455 --library ~/private/library.json
+  python3 scripts/bench_match.py --responsiveness
 
 Read-only: builds a throw-away index in a temporary folder.  Nothing is sent anywhere.
 """
@@ -20,6 +21,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -59,12 +61,45 @@ def run(index, tracks, label):
     return elapsed
 
 
+def responsiveness(index, tracks, seconds=4.0):
+    """How long another thread (in Nicotine+: the main thread) waits for the CPU while tracks are matched.
+
+    Python hands over between busy threads every 5 ms by itself.  This compares that with yielding explicitly.
+    """
+    wanted = [realistic.wanted(track) for track in tracks]
+    print(f"  delay of another thread while matching (Python {sys.version.split()[0]}):")
+    for label, pause in (("no yield", None), ("sleep(0) every 25 tracks", 0), ("sleep(1 ms) every 25 tracks", 0.001)):
+        stop = threading.Event()
+
+        def work(pause=pause, stop=stop):
+            count = 0
+            while not stop.is_set():
+                index.match(wanted[count % len(wanted)], 4.0)
+                count += 1
+                if pause is not None and count % 25 == 0:
+                    time.sleep(pause)
+        thread = threading.Thread(target=work)
+        thread.start()
+        delays, end = [], time.monotonic() + seconds
+        while time.monotonic() < end:
+            began = time.perf_counter()
+            time.sleep(0.002)
+            delays.append((time.perf_counter() - began - 0.002) * 1000)
+        stop.set()
+        thread.join()
+        delays.sort()
+        print(f"    {label:<30} median {delays[len(delays) // 2]:6.1f} ms   p99 {delays[len(delays) * 99 // 100]:6.1f} ms"
+              f"   max {delays[-1]:6.1f} ms   ({len(delays)} samples)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tracks", default="300,1455", help="playlist sizes (comma-separated)")
     parser.add_argument("--library", help="JSON export of a library index (stays local)")
     parser.add_argument("--playlist", help="saved Apple Music playlist page (HTML)")
     parser.add_argument("--seed", type=int, default=1455)
+    parser.add_argument("--responsiveness", action="store_true",
+                        help="also measure how long another thread waits while tracks are matched")
     parser.add_argument("--reference", action="store_true",
                         help="compare every title with every library title (the pre-index algorithm)")
     args = parser.parse_args()
@@ -90,6 +125,8 @@ def main():
               f"{'  [reference: every title vs every title]' if args.reference else ''}")
         for size in (int(value) for value in args.tracks.split(",") if value):
             run(index, generator.playlist(rows, size), f"{size}-track playlist")
+        if args.responsiveness:
+            responsiveness(index, generator.playlist(rows, 1455))
         if args.playlist:
             from soulsync import applemusic
             html = open(args.playlist, encoding="utf-8").read()

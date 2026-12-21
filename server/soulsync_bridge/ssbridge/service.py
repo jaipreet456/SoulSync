@@ -19,8 +19,6 @@ from .searches import SearchManager
 from .settings import READ_ONLY_VIA_API, Settings, SettingsError
 from .util import MainThreadCaller, guard, log, log_exception, setup_logging
 
-MATCH_YIELD_EVERY = 25       # library check: let other threads run every this many tracks
-
 
 def default_data_dir():
     base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
@@ -381,17 +379,16 @@ class Service:
     def r_library_match(self, body, **_):
         """Read-only: which of these tracks are already on one of the library drives?
 
-        One check at a time (a repeated request waits instead of competing for
-        the CPU with Nicotine+), and it pauses briefly every few tracks so
-        Nicotine+'s threads are never starved.
+        One check at a time: a repeated request waits instead of competing for
+        the CPU with Nicotine+.  No explicit yielding: Python hands over to
+        other threads every 5 ms, and time.sleep(0) made them wait several
+        times longer (scripts/bench_match.py --responsiveness).
         """
         tracks = body.get("tracks") or []
         tolerance = self.settings["duration_tolerance_s"]
         results = []
         with self._match_lock:
             for index, track in enumerate(tracks):
-                if index and index % MATCH_YIELD_EVERY == 0:
-                    time.sleep(0)
                 results.append(self._match_result(index, track, tolerance))
         return {"results": results, "library_state": self.library.state}
 
