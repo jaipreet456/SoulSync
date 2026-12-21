@@ -94,8 +94,8 @@ def answer(env, track, users=3):
 
 
 def nothing_left_running(env, job_id):
-    report = env.service.engine.cancel_report(job_id)
-    assert report["complete"], report
+    tracks = env.service.db.job_tracks(job_id)
+    assert not [track for track in tracks if track["state"] not in jobs_module.TERMINAL or track["search_token"]]
     assert not env.core.search.allowed, "no search of the job may still accept results"
     assert not [record for record in env.service.downloads.active.values() if record.get("job_id") == job_id]
 
@@ -155,6 +155,41 @@ def test_cancel_with_a_download_in_progress_stops_the_transfer(big):
         run_engine(big, 1)
     assert not big.core.downloads.transfers
     nothing_left_running(big, job_id)
+
+
+def test_cancel_after_a_lost_search(big):
+    """The bridge restarted during a search: its token means nothing any more and must not linger."""
+    job_id = create(big, NEW_SONGS[:2])
+    big.service.tick()
+    track = searching_tracks(big)[0]
+    big.service.searches.sessions.clear()
+    big.core.search.allowed.clear()
+    big.service.engine._last_auto_search = time.time()
+    big.service.tick()
+    track = big.service.db.get_track(track["id"])
+    assert track["state"] == "missing" and track["search_token"] is None
+    body = big.api.call("POST", f"/api/jobs/{job_id}/action", {"action": "cancel"})[1]
+    assert body["cancel"] == {"downloading": 0, "complete": True}
+    nothing_left_running(big, job_id)
+
+
+def test_cancel_leaves_other_playlists_alone_and_waits_for_a_file_being_finished(big):
+    jobs = [create(big, [song], review=False) for song in NEW_SONGS[:2]]
+    for _ in range(4):
+        big.service.tick()
+        for track in searching_tracks(big):
+            answer(big, track)
+        run_engine(big, 1)
+    records = {job: big.service.db.job_downloads(job, dl.ACTIVE) for job in jobs}
+    assert [len(found) for found in records.values()] == [1, 1]
+    mine = big.service.downloads.active[records[jobs[0]][0]["id"]]
+    big.service.downloads._set(mine, status=dl.PROCESSING)
+    body = big.api.call("POST", f"/api/jobs/{jobs[0]}/action", {"action": "cancel"})[1]
+    assert body["status"] == "cancelled" and body["cancel"] == {"downloading": 1, "complete": False}
+    big.service.downloads._set(mine, status=dl.COMPLETED)
+    body = big.api.call("POST", f"/api/jobs/{jobs[0]}/action", {"action": "cancel"})[1]
+    assert body["cancel"]["complete"]
+    assert len(big.service.db.job_downloads(jobs[1], dl.ACTIVE)) == 1, "the other playlist keeps downloading"
 
 
 def test_cancel_is_idempotent(big):

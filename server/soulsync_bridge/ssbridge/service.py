@@ -428,7 +428,7 @@ class Service:
     def r_job_action(self, params, body, **_):
         job_id, action = int(params["id"]), body.get("action")
         try:
-            self.main.call(self.engine.action, job_id, action, timeout=30)
+            report = self.main.call(self.engine.action, job_id, action, timeout=30)
         except KeyError as error:
             raise ApiError(404, "Job not found") from error
         job = self.db.get_job(job_id)
@@ -436,8 +436,7 @@ class Service:
             return {"deleted": True}
         result = self.engine.public_job(job)
         if action == "cancel":
-            # The confirmation the app waits for: nothing of the job is searching or transferring any more
-            result["cancel"] = self.engine.cancel_report(job_id)
+            result["cancel"] = report       # the confirmation the app waits for
         return result
 
     def r_job_track_action(self, params, body, **_):

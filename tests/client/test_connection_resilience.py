@@ -216,18 +216,19 @@ class FakeApi:
     def __init__(self, answers):
         self.answers = list(answers)
         self.calls = 0
+        self.timeouts = []
 
-    def job_action(self, job_id, action):
+    def job_action(self, job_id, action, timeout=45):
         assert action == "cancel"
         self.calls += 1
+        self.timeouts.append(timeout)
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return answer
 
 
-CONFIRMED = {"id": 3, "status": "cancelled", "cancel": {"status": "cancelled", "searching": 0, "downloading": 0,
-                                                       "unfinished_tracks": 0, "complete": True}}
+CONFIRMED = {"id": 3, "status": "cancelled", "cancel": {"downloading": 0, "complete": True}}
 
 
 class Clock:
@@ -265,12 +266,11 @@ def test_cancel_waits_through_a_reconnect():
 
 
 def test_cancel_waits_until_transfers_have_stopped():
-    busy = {"id": 3, "status": "cancelled", "cancel": {"status": "cancelled", "searching": 0, "downloading": 1,
-                                                       "unfinished_tracks": 0, "complete": False}}
+    busy = {"id": 3, "status": "cancelled", "cancel": {"downloading": 1, "complete": False}}
     api = FakeApi([busy, busy, CONFIRMED])
     answer, progress, _clock = run_cancel(lambda: api)
     assert answer is CONFIRMED and api.calls == 3
-    assert "Stopping: 1 transfer(s) still active…" in progress
+    assert "Stopping: 1 file(s) still being finished…" in progress
 
 
 def test_cancel_is_never_reported_without_confirmation():
@@ -283,7 +283,7 @@ def test_cancel_is_never_reported_without_confirmation():
 def test_cancel_of_a_job_that_no_longer_exists_is_confirmed():
     api = FakeApi([ApiError(404, "Job not found", "http")])
     answer, _progress, _clock = run_cancel(lambda: api)
-    assert answer["deleted"] and answer["cancel"]["complete"]
+    assert answer["deleted"]
     assert "no longer exists" in jobcontrol.confirmed_text(answer)
 
 
@@ -309,6 +309,23 @@ def test_cancel_retries_when_nicotine_is_busy_but_not_on_real_errors():
         run_cancel(lambda: api)
 
 
-def test_cancel_with_an_older_bridge_uses_the_job_status():
+def test_without_a_report_a_cancel_is_never_called_confirmed():
+    """A bridge without the report (API 3) says "cancelled", but not whether anything is still running."""
     api = FakeApi([{"id": 3, "status": "cancelled"}])
-    assert run_cancel(lambda: api)[0]["status"] == "cancelled"
+    with pytest.raises(jobcontrol.CancelNotConfirmed) as caught:
+        run_cancel(lambda: api)
+    assert "can't confirm" in str(caught.value) and api.calls == 1
+
+
+def test_the_time_limit_includes_slow_attempts():
+    clock = Clock()
+
+    class SlowApi(FakeApi):
+        def job_action(self, job_id, action, timeout=45):
+            clock.now += timeout                   # the server never answers
+            return super().job_action(job_id, action, timeout)
+    api = SlowApi([ApiError(0, "timed out", "timeout")] * 10)
+    with pytest.raises(jobcontrol.CancelNotConfirmed) as caught:
+        jobcontrol.confirm_cancel(lambda: api, 3, timeout=120, sleep=clock.sleep, clock=clock)
+    assert clock.now <= 120 and "within 120 s" in str(caught.value)
+    assert api.timeouts == [45, 45, 26]

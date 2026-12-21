@@ -214,6 +214,11 @@ class Database:
                               (*statuses, limit))
         return self.query("SELECT * FROM downloads ORDER BY id DESC LIMIT ?", (limit,))
 
+    def job_downloads(self, job_id, statuses):
+        marks = ", ".join("?" for _ in statuses)
+        return self.query(f"SELECT * FROM downloads WHERE job_id = ? AND status IN ({marks}) ORDER BY id",
+                          (job_id, *statuses))
+
     # Jobs #
 
     def get_job(self, job_id):

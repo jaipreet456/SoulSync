@@ -17,9 +17,9 @@ so the connection can be checked although the failure isn't shown to the user.
 
 import time
 
-from .api import ApiError
+from .api import ACTION_TIMEOUT, ApiError
 
-CANCEL_TIMEOUT = 120      # seconds to keep trying (also across a reconnect)
+CANCEL_TIMEOUT = 120      # seconds to keep trying in total (also across a reconnect)
 STATE_TIMEOUT = 45        # seconds to look for the outcome of a start; longer than the server's own limit (30 s)
 STATE_INTERVAL = 2.0
 
@@ -138,58 +138,46 @@ def confirm_cancel(get_api, job_id, timeout=CANCEL_TIMEOUT, on_progress=None, sl
                    clock=time.monotonic, on_failure=_ignore):
     """Cancel job *job_id* and wait for the server's confirmation.
 
-    *on_progress(text)* is told what is happening.
-    Returns the server's answer (the job with its ``cancel`` report).  Raises
-    ``CancelNotConfirmed`` if no confirmation arrives within *timeout* seconds,
-    and ``ApiError`` for answers that retrying cannot change (e.g. the job no
-    longer exists is *not* one of them: then nothing of it can run).
+    *on_progress(text)* is told what is happening.  Returns the server's answer
+    (the job with its ``cancel`` report).  A job that no longer exists counts as
+    cancelled: nothing of it can run.  Raises ``CancelNotConfirmed`` if there is
+    no confirmation within *timeout* seconds, all attempts included, or if the
+    server can't give one, and ``ApiError`` if it refused.
     """
-    progress = on_progress or (lambda _text: None)
+    progress = on_progress or _ignore
     deadline = clock() + timeout
-    last_problem = None
-    while True:
+    problem = None
+    while (left := deadline - clock()) > 0:
         api = get_api()
         if api is None:
-            last_problem = "not connected to the server"
+            problem = "not connected to the server"
             progress("Waiting for the connection to the server…")
         else:
             try:
-                answer = api.job_action(job_id, "cancel")
+                answer = api.job_action(job_id, "cancel", timeout=min(ACTION_TIMEOUT, left))
             except ApiError as error:
                 on_failure(api, error)
                 if error.status == 404:
-                    return {"id": job_id, "deleted": True, "cancel": {"complete": True}}
+                    return {"id": job_id, "deleted": True}
                 if error.kind == "http" and error.status not in (401, 503):     # 401: the app pairs again
                     raise
-                last_problem = str(error)
+                problem = str(error)
                 progress("The server hasn't confirmed the cancel yet; asking again…")
             else:
                 if answer.get("deleted"):
-                    return dict(answer, cancel={"complete": True})
-                report = answer.get("cancel")
-                if report is None and answer.get("status") == "cancelled":
-                    return answer           # an older bridge without the report
-                if report and report.get("complete"):
                     return answer
-                if report:
-                    last_problem = _still_active(report)
-                    progress(f"Stopping: {last_problem}…")
-        if clock() >= deadline:
-            raise CancelNotConfirmed(f"The server didn't confirm the cancel within {timeout:g} s"
-                                     + (f" ({last_problem})" if last_problem else "")
-                                     + ". The playlist may still be running on the server; try again.")
-        sleep(1.0 if api is None else 2.0)
-
-
-def _still_active(report):
-    parts = []
-    if report.get("searching"):
-        parts.append(f"{report['searching']} search(es)")
-    if report.get("downloading"):
-        parts.append(f"{report['downloading']} transfer(s)")
-    if report.get("unfinished_tracks") and not parts:
-        parts.append(f"{report['unfinished_tracks']} track(s)")
-    return (", ".join(parts) + " still active") if parts else f"job is {report.get('status')}"
+                report = answer.get("cancel")
+                if report is None:
+                    raise CancelNotConfirmed(
+                        "The server accepted the cancel but can't confirm that nothing is running any more, because "
+                        "its SoulSync plugin is older than this app. Check Downloads, and update the plugin.")
+                if report["complete"]:
+                    return answer
+                problem = f"{report['downloading']} file(s) still being finished"
+                progress(f"Stopping: {problem}…")
+        sleep(max(0, min(1.0 if api is None else 2.0, deadline - clock())))
+    raise CancelNotConfirmed(f"The server didn't confirm the cancel within {timeout:g} s ({problem}). The playlist may "
+                             "still be running on the server; try again.")
 
 
 def confirmed_text(answer):

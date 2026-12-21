@@ -174,8 +174,8 @@ class BridgeApi:
     def job(self, job_id):
         return self.get(f"/api/jobs/{job_id}")
 
-    def job_action(self, job_id, action):
-        return self.request("POST", f"/api/jobs/{job_id}/action", body={"action": action}, timeout=ACTION_TIMEOUT)
+    def job_action(self, job_id, action, timeout=ACTION_TIMEOUT):
+        return self.request("POST", f"/api/jobs/{job_id}/action", body={"action": action}, timeout=timeout)
 
     def job_track_action(self, job_id, track_id, action, candidate=None):
         body = {"action": action}

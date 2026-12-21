@@ -236,6 +236,7 @@ class PlaylistEngine:
         return added
 
     def action(self, job_id, action):
+        """Returns the report of a cancel (see _cancel), else None."""
         job = self.db.get_job(job_id)
         if job is None:
             raise KeyError("No such job")
@@ -245,24 +246,7 @@ class PlaylistEngine:
         elif action == "resume" and job["status"] in ("paused", "completed"):
             self.db.update("jobs", job_id, {"status": "running"})
         elif action == "cancel":
-            # Idempotent: cancelling again (e.g. the app retrying after a lost reply) re-checks that nothing of
-            # the job is still searching or transferring, and succeeds.
-            for track in self.db.job_tracks(job_id):
-                if track.get("search_token"):
-                    self.searches.stop_main_thread(track["search_token"])
-                if track["state"] in TERMINAL:
-                    if track.get("search_token"):
-                        self.db.update("job_tracks", track["id"], {"search_token": None})
-                    continue
-                if track["state"] == "downloading" and track.get("download_id"):
-                    self.downloads.cancel(track["download_id"])
-                self.db.update("job_tracks", track["id"], {"state": "cancelled", "detail": "Job cancelled",
-                                                           "search_token": None})
-            for record in self._active_downloads(job_id):
-                self.downloads.cancel(record["id"])
-            if job["status"] != "cancelled":
-                self.db.update("jobs", job_id, {"status": "cancelled"})
-                log("Playlist job %s cancelled", job_id)
+            return self._cancel(job)
         elif action == "retry_failed":
             for track in self.db.job_tracks(job_id):
                 if track["state"] in ("failed", "not_found", "cancelled"):
@@ -280,24 +264,28 @@ class PlaylistEngine:
             self.db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
         else:
             raise ValueError(f"Action '{action}' not possible for a {job['status']} job")
-        return True
+        return None
 
-    def _active_downloads(self, job_id):
-        return [record for record in self.db.downloads(statuses=sorted(dl.ACTIVE), limit=100000)
-                if record.get("job_id") == job_id]
+    def _cancel(self, job):
+        """Stop everything of a job.  Returns what is still active: the app reports a cancel only when it is complete.
 
-    def cancel_report(self, job_id):
-        """What is still active for a job: the server's confirmation that a cancel is complete."""
-        job = self.db.get_job(job_id)
-        if job is None:
-            raise KeyError("No such job")
-        tracks = self.db.job_tracks(job_id)
-        searching = sum(1 for track in tracks if track["state"] == "searching" or track.get("search_token"))
-        unfinished = sum(1 for track in tracks if track["state"] not in TERMINAL)
-        downloads = len(self._active_downloads(job_id))
-        return {"status": job["status"], "searching": searching, "downloading": downloads,
-                "unfinished_tracks": unfinished,
-                "complete": job["status"] == "cancelled" and not (searching or downloads or unfinished)}
+        Idempotent: the app asks again after a lost reply, or until nothing is active any more.  All of the job's
+        searches and transfers end here; only a file that is just being checked or moved can't be interrupted.
+        """
+        for track in self.db.job_tracks(job["id"]):
+            if track["state"] in TERMINAL:
+                continue
+            if track.get("search_token"):
+                self.searches.stop_main_thread(track["search_token"])      # late results are dropped from now on
+            self.db.update("job_tracks", track["id"], {"state": "cancelled", "detail": "Job cancelled",
+                                                       "search_token": None})
+        for record in self.db.job_downloads(job["id"], dl.ACTIVE):
+            self.downloads.cancel(record["id"])
+        if job["status"] != "cancelled":
+            self.db.update("jobs", job["id"], {"status": "cancelled"})
+            log("Playlist job %s cancelled", job["id"])
+        downloading = len(self.db.job_downloads(job["id"], dl.ACTIVE))
+        return {"downloading": downloading, "complete": downloading == 0}
 
     def track_action(self, job_id, track_id, action, candidate=None):
         """The user's decision on one track.
@@ -597,7 +585,8 @@ class PlaylistEngine:
         elapsed = time.time() - (track.get("search_started") or 0)
 
         if session is None:
-            self.db.update("job_tracks", track["id"], {"state": "missing", "detail": "Search lost; retrying"})
+            self.db.update("job_tracks", track["id"], {"state": "missing", "search_token": None,
+                                                       "detail": "Search lost; retrying"})
             return True
         if elapsed < settings["search_wait_s"]:
             return False
