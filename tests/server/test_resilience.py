@@ -433,5 +433,6 @@ def test_an_empty_run_never_changes_a_cancelled_job(big):
 
 
 def test_engine_constants_are_sane():
+    """Guards against accidentally loosening the empty-search and main-thread limits."""
     assert jobs_module.EMPTY_STREAK >= 3
     assert jobs_module.MATCH_BUDGET_S <= 0.1
