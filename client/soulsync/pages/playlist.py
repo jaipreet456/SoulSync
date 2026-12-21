@@ -383,12 +383,19 @@ class PlaylistPage(Page):
     def check_remaining(self, job_id):
         """Search for the songs Soulseek gave no answer for: in the same review, or in a follow-up once confirmed."""
         def done(job):
-            follow_up = job.get("follow_up")
-            if follow_up:
-                self.toast("The remaining songs have their own review now. Nothing is downloaded until you confirm it.")
-            self.show_review(follow_up or job_id)
+            if not self._open_follow_up(job):
+                self.show_review(job_id)
 
         self.call(lambda api: api.job_action(job_id, "check_remaining"), done)
+
+    def _open_follow_up(self, job):
+        """Show the follow-up review the server opened for songs that need a new search, if it did."""
+        if not job.get("follow_up"):
+            return False
+        self.toast("Songs that need a new search are in a review of their own. Nothing is downloaded until you "
+                   "confirm it.")
+        self.show_review(job["follow_up"])
+        return True
 
     def show_job(self, job_id):
         self.selected_job = job_id
@@ -470,6 +477,9 @@ class PlaylistPage(Page):
             if action == "cancel":
                 button.add_css_class("destructive-action")
             button.connect("clicked", lambda _b, a=action: self._job_action(a))
+            if action == "retry_failed":
+                button.set_tooltip_text("Tries the sources you approved again, if one is still usable. Songs without "
+                                        "one are searched for again in a separate review.")
             self.job_buttons[action] = button
             actions.append(button)
         head.append(actions)
@@ -480,7 +490,7 @@ class PlaylistPage(Page):
         self.decision_label.add_css_class("dim-label")
         self.decision_bar.append(self.decision_label)
         decision_buttons = Gtk.Box(spacing=6)
-        for action, label in (("have", "Mark as in library"), ("download", "Download anyway")):
+        for action, label in (("have", "Mark as in library"), ("download", "Find a source to review")):
             button = Gtk.Button(label=label)
             button.connect("clicked", lambda _b, a=action: self._track_action(a))
             decision_buttons.append(button)
@@ -683,6 +693,7 @@ class PlaylistPage(Page):
         def done(job):
             self._render_job(job)
             self._refresh_jobs()
+            self._open_follow_up(job)
 
         self.call(lambda api: api.job_track_action(job_id, track_id, action), done)
 
@@ -705,12 +716,13 @@ class PlaylistPage(Page):
         self._do_job_action(job_id, action)
 
     def _do_job_action(self, job_id, action):
-        def done(_result):
+        def done(result):
             if action == "delete":
                 self.selected_job = None
                 self.detail_stack.set_visible_child_name("empty")
             self._refresh_jobs()
             self._refresh_job()
+            self._open_follow_up(result)
 
         if action == "check_remaining":
             self.check_remaining(job_id)

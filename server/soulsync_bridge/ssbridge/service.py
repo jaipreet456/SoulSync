@@ -436,11 +436,11 @@ class Service:
 
     def r_job_track_action(self, params, body, **_):
         try:
-            self.main.call(self.engine.track_action, int(params["id"]), int(params["track"]), body.get("action"),
-                           body.get("candidate"), timeout=30)
+            extra = self.main.call(self.engine.track_action, int(params["id"]), int(params["track"]),
+                                   body.get("action"), body.get("candidate"), timeout=30)
         except KeyError as error:
             raise ApiError(404, "Track not found") from error
-        return self.engine.public_job(self.db.get_job(int(params["id"])), include_tracks=True)
+        return dict(self.engine.public_job(self.db.get_job(int(params["id"])), include_tracks=True), **extra)
 
     def r_job_review(self, params, **_):
         """Pre-download review: progress, breakdown, sizes and free space (read-only)."""

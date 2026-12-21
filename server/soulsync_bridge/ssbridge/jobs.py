@@ -9,7 +9,7 @@ new ──match──▶ existing (already on one of the library drives; skipped
                  └── next query ◀───────┘ (no results)   └─ next candidate (failed / rejected)
 Terminal: existing, possible, skipped, done, failed, not_found, not_checked, cancelled
 *not_found*: Soulseek works, nobody shares the song.  *not_checked*: Soulseek delivered nothing, so nobody knows.
-A "possible" track is downloaded only if the user chooses "Download anyway".
+A "possible" track is searched for only if the user asks for it, and then reviewed like any other.
 
 Pre-download review (every playlist)
 ------------------------------------
@@ -238,15 +238,17 @@ class PlaylistEngine:
                                "Checking again")
             self.db.update("jobs", job_id, {"status": ANALYZING})
         elif action == "retry_failed":
-            for track in self.db.job_tracks(job_id):
-                if track["state"] in ("failed", "not_found", "cancelled"):
-                    self.db.update("job_tracks", track["id"], {
-                        "state": "missing", "detail": "Retrying", "query_index": 0, "candidates": [],
-                        "cand_index": 0, "attempts": 0, "download_id": None})
+            songs = [track for track in self.db.job_tracks(job_id)
+                     if track["state"] in ("failed", "not_found", "cancelled")]
+            if job["status"] not in PRE_DOWNLOAD and job["status"] != "cancelled":
+                return self._retry_confirmed(job, songs)
             # During review, searching again is part of the analysis: still nothing is downloaded.  A cancelled
             # job is restarted as a new analysis, so it is reviewed and confirmed again before downloading.
-            again = job["status"] in PRE_DOWNLOAD or job["status"] == "cancelled"
-            self.db.update("jobs", job_id, {"status": ANALYZING if again else "running"})
+            for track in songs:
+                self.db.update("job_tracks", track["id"], {
+                    "state": "missing", "detail": "Retrying", "query_index": 0, "candidates": [],
+                    "cand_index": 0, "attempts": 0, "download_id": None})
+            self.db.update("jobs", job_id, {"status": ANALYZING})
         elif action == "delete":
             if job["status"] not in ("cancelled", "completed"):
                 raise ValueError("Cancel the job before removing it")
@@ -255,6 +257,19 @@ class PlaylistEngine:
         else:
             raise ValueError(f"Action '{action}' not possible for a {job['status']} job")
         return {}
+
+    def _retry_confirmed(self, job, songs):
+        """Download from approved sources that are still usable; the other songs need a new search and review."""
+        search = []
+        for track in songs:
+            if sources.next_approved(self.db, dict(track, cand_index=0)) is None:
+                search.append(track)
+                continue
+            self.db.update("job_tracks", track["id"], {"state": "ready", "detail": "Retrying", "cand_index": 0,
+                                                       "attempts": 0, "download_id": None})
+        if len(search) < len(songs):
+            self.db.update("jobs", job["id"], {"status": "running"})
+        return {"follow_up": self._to_follow_up(job, search, "Searching for other sources")} if search else {}
 
     def _to_follow_up(self, job, tracks, detail):
         review_id = followup.move_songs(self.db, job, tracks, detail)
@@ -287,7 +302,9 @@ class PlaylistEngine:
     def track_action(self, job_id, track_id, action, candidate=None):
         """The user's decision on one track.
 
-        "download" (anyway) and "have" (mark as in library) work in every job.
+        "download" (anyway) and "have" (mark as in library) work in every job;
+        in a confirmed one, "download" looks for a source in a follow-up review.
+        Returns its id then, like ``action()``.
         In a job under review also: "choose" (*candidate*: index into the
         track's candidate pool), "skip" (leave it out) and "include" (take it
         back).  Nothing here starts a download in a job under review.
@@ -303,13 +320,12 @@ class PlaylistEngine:
             meta["force"] = True
             meta.pop("pick", None)
             meta.pop("review_skipped", None)
+            if not in_review:
+                return {"follow_up": self._to_follow_up(job, [dict(track, meta=meta)], "Download requested")}
             self.db.update("job_tracks", track_id, {
                 "state": "missing", "meta": meta, "detail": "Download requested", "query_index": 0,
                 "candidates": [], "cand_index": 0, "attempts": 0, "download_id": None})
-            if in_review:
-                self.db.update("jobs", job_id, {"status": ANALYZING})   # search for it, then review again
-            elif job["status"] in ("completed", "paused"):
-                self.db.update("jobs", job_id, {"status": "running"})
+            self.db.update("jobs", job_id, {"status": ANALYZING})   # search for it, then review again
         elif action == "have" and track["state"] in ("new", "possible", "missing", "not_found", "not_checked", "failed",
                                                           "ready"):
             meta["force"] = False
@@ -345,7 +361,7 @@ class PlaylistEngine:
         else:
             raise ValueError(f"Action '{action}' not possible for a {track['state']} track"
                              + ("" if in_review or action in ("download", "have") else " outside review"))
-        return True
+        return {}
 
     def set_quality(self, job_id, ceiling):
         """Quality ceiling for a job under review: the best candidate at or below it is chosen per track."""

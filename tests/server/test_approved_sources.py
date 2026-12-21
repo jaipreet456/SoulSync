@@ -160,3 +160,97 @@ def test_playlists_confirmed_by_an_older_bridge_get_a_review_for_what_is_left(en
         run_engine(env, 1)
     assert states(env, follow_up["id"]) == {"ready": 1} and len(env.core.sent) == searches + 1
     assert env.service.db.downloads() == []
+
+
+# Asking for new sources after the confirmation #
+
+def act(env, job, action, track=None):
+    path = f"/api/jobs/{job}" + (f"/tracks/{track['id']}" if track else "") + "/action"
+    status, body = env.api.call("POST", path, {"action": action})
+    assert status == 200, body
+    return body
+
+
+def review_again(env, job, user):
+    """Answer the searches of the follow-up review *job* with a source nobody has seen yet."""
+    for _ in range(4):
+        for track in searching_tracks(env):
+            env.events.emit("file-search-response", search_response(track["search_token"], user, [
+                (f"New\\{track['artists'][0]}\\A\\{track['title']}.flac", 30 * MB, {1: 200, 4: 44100, 5: 16})]))
+        run_engine(env, 1)
+    assert env.service.db.get_job(job)["status"] == "review"
+
+
+def test_retry_failed_reviews_new_sources_before_downloading_them(env):
+    job = review(env, users=1)
+    confirm(env, job)
+    run_engine(env, 1)
+    fail_download(env, job)
+    assert states(env, job) == {"failed": 1}
+    follow_up = act(env, job, "retry_failed")["follow_up"]
+    review_again(env, follow_up, "newcomer")
+    run_engine(env, 5)
+    assert users_tried(env) == ["user0"], "the new source waits for the confirmation"
+    confirm(env, follow_up)
+    run_engine(env, 1)
+    assert users_tried(env) == ["user0", "newcomer"]
+
+
+def test_retry_failed_uses_an_approved_source_that_works_again(env):
+    job = review(env, songs=2, users=1)
+    confirm(env, job)
+    run_engine(env, 1)
+    for track in env.service.db.job_tracks(job):
+        env.service.downloads._set(env.service.downloads.active[track["download_id"]], status=dl.FAILED, error="x")
+    run_engine(env, 2)
+    assert states(env, job) == {"failed": 2}
+    first, second = env.service.db.job_tracks(job)
+    env.service.db.execute("DELETE FROM blocklist WHERE vpath = ?", (first["candidates"][0]["path"],))
+    searches = len(env.core.sent)
+    follow_up = act(env, job, "retry_failed")["follow_up"]
+    assert [t["id"] for t in env.service.db.job_tracks(follow_up)] == [second["id"]]
+    assert states(env, job) == {"ready": 1} and len(env.core.sent) == searches
+    env.service.engine._last_auto_search = float("inf")
+    env.service.tick()
+    assert states(env, job) == {"downloading": 1}
+
+
+@pytest.mark.parametrize("state", ["possible", "existing", "skipped", "not_found", "not_checked", "failed"])
+def test_download_anyway_after_the_confirmation_leads_to_a_review(env, state):
+    job = review(env, songs=2)
+    song = env.service.db.job_tracks(job)[1]
+    env.service.db.update("job_tracks", song["id"], {"state": state})
+    confirm(env, job)
+    run_engine(env, 1)
+    follow_up = act(env, job, "download", song)["follow_up"]
+    review_again(env, follow_up, "newcomer")
+    run_engine(env, 3)
+    assert {record["job_id"] for record in env.service.db.downloads()} == {job}
+    assert song["id"] not in {record["track_id"] for record in env.service.db.downloads()}
+
+
+def test_all_routes_share_one_follow_up_review(env):
+    job = review(env, songs=3, users=1)
+    unchecked, possible = env.service.db.job_tracks(job)[1:]
+    env.service.db.update("job_tracks", unchecked["id"], {"state": "not_checked"})
+    env.service.db.update("job_tracks", possible["id"], {"state": "possible"})
+    confirm(env, job)
+    run_engine(env, 1)
+    env.service.engine._last_auto_search = float("inf")
+    record = env.service.downloads.active[only_track(env, job)["download_id"]]
+    env.service.downloads._set(record, status=dl.FAILED, error="x")
+    env.service.tick()
+    reviews = {act(env, job, "retry_failed")["follow_up"], act(env, job, "check_remaining")["follow_up"],
+               act(env, job, "download", possible)["follow_up"]}
+    assert len(reviews) == 1 and len(env.service.db.job_tracks(reviews.pop())) == 3
+
+
+def test_a_cancelled_playlist_is_confirmed_again_before_it_downloads(env):
+    job = review(env)
+    confirm(env, job)
+    run_engine(env, 1)
+    act(env, job, "cancel")
+    assert act(env, job, "retry_failed")["status"] == "analyzing"
+    review_again(env, job, "newcomer")
+    run_engine(env, 3)
+    assert len(users_tried(env)) == 1, "only the download from before the cancel"
