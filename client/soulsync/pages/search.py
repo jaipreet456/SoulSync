@@ -400,7 +400,8 @@ class SearchPage(Page):
                 message += f" · {len(errors)} failed: {errors[0]['error']}"
             self.toast(message)
 
-        self.call(lambda _api: jobcontrol.start_downloads(self.window.current_api, payload), done)
+        self.call(lambda _api: jobcontrol.start_downloads(
+            self.window.current_api, payload, on_failure=self.window.connection.request_failed), done)
 
     def header_widgets(self):
         button = Gtk.Button(icon_name="folder-download-symbolic", tooltip_text="Open Downloads")

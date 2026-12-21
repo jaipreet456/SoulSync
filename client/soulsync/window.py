@@ -234,12 +234,7 @@ class MainWindow(Adw.ApplicationWindow):
                 on_error(error)
             elif not quiet:
                 self.toast(self.describe_error(error))
-            if isinstance(error, ApiError):
-                if error.status == 401:
-                    self.connection.reconnect()          # token changed on the server: pair again
-                elif error.kind in ("timeout", "connection"):
-                    # Only a failed health check rebuilds the tunnel; one slow or broken request never does
-                    self.connection.check_health()
+            self.connection.request_failed(api, error)
 
         run_async(lambda: func(api), on_done, error_handler)
 
@@ -272,7 +267,8 @@ class MainWindow(Adw.ApplicationWindow):
             if on_done is not None:
                 on_done(answer)
 
-        run_async(lambda: jobcontrol.confirm_cancel(self.current_api, job_id, on_progress=progress),
+        run_async(lambda: jobcontrol.confirm_cancel(self.current_api, job_id, on_progress=progress,
+                                                    on_failure=self.connection.request_failed),
                   finish, lambda error: finish(None, error))
 
     @staticmethod

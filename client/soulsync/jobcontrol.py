@@ -9,6 +9,10 @@ whether the server did what it was asked:
   confirmation arrives or the time limit passes.
 * Starting downloads is never repeated.  The app asks the server for its
   actual state instead and reports that.
+
+*get_api* returns the current API client, or None while the app is
+(re)connecting.  *on_failure(api, error)* is told about every failed request,
+so the connection can be checked although the failure isn't shown to the user.
 """
 
 import time
@@ -33,7 +37,11 @@ def _outcome_unknown(error):
     return error.kind != "http" or error.status >= 500
 
 
-def _look_until(get_api, look, timeout, sleep, clock):
+def _ignore(*_args):
+    pass
+
+
+def _look_until(get_api, look, timeout, sleep, clock, on_failure):
     """Call *look(api)* until it returns something true or *timeout* passes.
 
     Returns (result, answered); *answered* tells whether the server answered the last time it was asked.
@@ -45,7 +53,8 @@ def _look_until(get_api, look, timeout, sleep, clock):
             try:
                 result, answered = look(api), True
             except ApiError as error:
-                if not _outcome_unknown(error):
+                on_failure(api, error)
+                if not _outcome_unknown(error) and error.status != 401:     # 401: the app pairs again
                     raise
         if result or clock() >= deadline:
             return result, answered
@@ -60,7 +69,7 @@ def _connected(get_api):
 
 
 def confirm_download(get_api, job_id, accept_incomplete=False, timeout=STATE_TIMEOUT, sleep=time.sleep,
-                     clock=time.monotonic):
+                     clock=time.monotonic, on_failure=_ignore):
     """The user's "Download" for a reviewed playlist.  Returns the server's plan once the job is confirmed.
 
     If the reply is lost, the server's state decides.  Raises ``StartNotConfirmed`` when it doesn't show the
@@ -70,6 +79,7 @@ def confirm_download(get_api, job_id, accept_incomplete=False, timeout=STATE_TIM
     try:
         return api.job_confirm(job_id, accept_incomplete=accept_incomplete)
     except ApiError as error:
+        on_failure(api, error)
         if not _outcome_unknown(error):
             raise
 
@@ -77,7 +87,7 @@ def confirm_download(get_api, job_id, accept_incomplete=False, timeout=STATE_TIM
         plan = api.job_review(job_id)
         return plan if plan["job"]["status"] in ("running", "paused", "completed") else None
 
-    plan, answered = _look_until(get_api, started, timeout, sleep, clock)
+    plan, answered = _look_until(get_api, started, timeout, sleep, clock, on_failure)
     if plan:
         return plan
     raise StartNotConfirmed(
@@ -87,7 +97,8 @@ def confirm_download(get_api, job_id, accept_incomplete=False, timeout=STATE_TIM
         "once the app is connected again, before pressing Download again.")
 
 
-def start_downloads(get_api, items, timeout=STATE_TIMEOUT, sleep=time.sleep, clock=time.monotonic):
+def start_downloads(get_api, items, timeout=STATE_TIMEOUT, sleep=time.sleep, clock=time.monotonic,
+                    on_failure=_ignore):
     """Download files the user picked in Search.  Returns {"created", "errors"} like the server does.
 
     If the reply is lost, the server's download list decides which files were queued; asking again could queue
@@ -98,6 +109,7 @@ def start_downloads(get_api, items, timeout=STATE_TIMEOUT, sleep=time.sleep, clo
     try:
         return api.create_downloads(items)
     except ApiError as error:
+        on_failure(api, error)
         if not _outcome_unknown(error):
             raise
     wanted = {(item["user"], item["path"]) for item in items}
@@ -109,7 +121,7 @@ def start_downloads(get_api, items, timeout=STATE_TIMEOUT, sleep=time.sleep, clo
                 queued[record["user"], record["path"]] = record
         return len(queued) == len(wanted)
 
-    _complete, answered = _look_until(get_api, all_queued, timeout, sleep, clock)
+    _complete, answered = _look_until(get_api, all_queued, timeout, sleep, clock, on_failure)
     if not queued:
         raise StartNotConfirmed(
             "The server didn't confirm in time, and its download list shows none of these files. You can try again."
@@ -123,11 +135,10 @@ def start_downloads(get_api, items, timeout=STATE_TIMEOUT, sleep=time.sleep, clo
 
 
 def confirm_cancel(get_api, job_id, timeout=CANCEL_TIMEOUT, on_progress=None, sleep=time.sleep,
-                   clock=time.monotonic):
+                   clock=time.monotonic, on_failure=_ignore):
     """Cancel job *job_id* and wait for the server's confirmation.
 
-    *get_api* returns the current API client, or None while not connected
-    (the app is reconnecting).  *on_progress(text)* is told what is happening.
+    *on_progress(text)* is told what is happening.
     Returns the server's answer (the job with its ``cancel`` report).  Raises
     ``CancelNotConfirmed`` if no confirmation arrives within *timeout* seconds,
     and ``ApiError`` for answers that retrying cannot change (e.g. the job no
@@ -145,9 +156,10 @@ def confirm_cancel(get_api, job_id, timeout=CANCEL_TIMEOUT, on_progress=None, sl
             try:
                 answer = api.job_action(job_id, "cancel")
             except ApiError as error:
+                on_failure(api, error)
                 if error.status == 404:
                     return {"id": job_id, "deleted": True, "cancel": {"complete": True}}
-                if error.kind == "http" and error.status not in (502, 503, 504):
+                if error.kind == "http" and error.status not in (401, 503):     # 401: the app pairs again
                     raise
                 last_problem = str(error)
                 progress("The server hasn't confirmed the cancel yet; asking again…")

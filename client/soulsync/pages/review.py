@@ -603,8 +603,9 @@ class ReviewView:
 
         report = (self.plan or {}).get("import")
         accept = bool(report) and not report.get("complete") and self.accept_incomplete.get_active()
-        self.page.call(lambda _api: jobcontrol.confirm_download(self.page.window.current_api, job_id, accept),
-                       done, failed)
+        window = self.page.window
+        self.page.call(lambda _api: jobcontrol.confirm_download(
+            window.current_api, job_id, accept, on_failure=window.connection.request_failed), done, failed)
 
     def _retrieve_missing(self):
         """Import the playlist again and add what this review is missing (the server skips what it has)."""

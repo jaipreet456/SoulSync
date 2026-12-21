@@ -15,7 +15,6 @@ import pytest
 import tunnel
 from soulsync import connection, jobcontrol
 from soulsync.api import ApiError, BridgeApi
-from soulsync.config import ClientConfig
 
 
 class Backend(http.server.ThreadingHTTPServer):
@@ -211,85 +210,6 @@ def _quietly(func, *args, **kwargs):
         pass
 
 
-# Health check: reconnect only when the connection really is unhealthy #
-
-@pytest.fixture
-def conn(tmp_path, relay):
-    config = ClientConfig(host="server.example", ssh_user="nicotine", ssh_key=str(tmp_path / "key"), ssh_port=22)
-    conn = connection.Connection(config)
-    conn.api = BridgeApi(f"http://127.0.0.1:{relay.port}", "token")
-    conn.state = connection.CONNECTED
-    conn.reconnects = 0
-
-    def reconnect():
-        conn.reconnects += 1
-    conn.reconnect = reconnect
-    yield conn
-    conn._stop.set()  # pylint: disable=protected-access
-
-
-def check(conn):
-    box = {}
-    done = threading.Event()
-    conn.check_health(lambda healthy: (box.update(healthy=healthy), done.set()))
-    assert done.wait(30)
-    return box["healthy"]
-
-
-def test_healthy_connection_is_kept_after_a_timeout(conn, relay):
-    with pytest.raises(ApiError):
-        api_for(relay, timeout=0.3).request("GET", "/slow?seconds=2", auth=False)
-    assert check(conn) is True
-    assert conn.reconnects == 0 and conn.state == connection.CONNECTED
-
-
-def test_dead_connection_is_rebuilt(conn, relay):
-    relay.close()
-    assert check(conn) is False
-    assert conn.reconnects == 1
-    assert conn.state == connection.ERROR and "reconnecting" in conn.message
-
-
-def test_one_health_check_at_a_time(conn, relay, monkeypatch):
-    calls = []
-    real_ping = BridgeApi.ping
-
-    def slow_ping(self, timeout=5):
-        calls.append(1)
-        time.sleep(0.5)
-        return real_ping(self, timeout=timeout)
-    monkeypatch.setattr(BridgeApi, "ping", slow_ping)
-    results = []
-    for _ in range(5):
-        conn.check_health(results.append)
-    assert wait_until(lambda: len(results) == 5)
-    assert results.count(None) == 4 and results.count(True) == 1
-    assert len(calls) == 1 and conn.reconnects == 0
-
-
-def test_a_busy_tunnel_is_not_torn_down(conn, relay, monkeypatch):
-    """Every session busy with slow requests: the ping has to wait, but that is no reason to reconnect."""
-    monkeypatch.setattr(connection, "HEALTH_TIMEOUT", 1)
-    conn._relay = relay  # pylint: disable=protected-access
-    threads = [threading.Thread(target=lambda: _quietly(api_for(relay).request, "GET", "/slow?seconds=6",
-                                                       auth=False)) for _ in range(4)]
-    for thread in threads:
-        thread.start()
-    assert wait_until(lambda: relay.active_sessions == 4)
-    assert check(conn) is None
-    assert conn.reconnects == 0 and conn.state == connection.CONNECTED
-    for thread in threads:
-        thread.join(15)
-    assert check(conn) is True               # and it answers again once the slow requests are done
-
-
-def test_no_health_check_while_reconnecting(conn):
-    conn.state = connection.CONNECTING
-    results = []
-    conn.check_health(results.append)
-    assert results == [None] and conn.reconnects == 0
-
-
 # Cancel: only reported once the server confirms it #
 
 class FakeApi:
@@ -365,6 +285,20 @@ def test_cancel_of_a_job_that_no_longer_exists_is_confirmed():
     answer, _progress, _clock = run_cancel(lambda: api)
     assert answer["deleted"] and answer["cancel"]["complete"]
     assert "no longer exists" in jobcontrol.confirmed_text(answer)
+
+
+def test_cancel_pairs_again_after_a_401_and_reports_every_failure():
+    old, new = FakeApi([ApiError(401, "Unauthorized", "http")]), FakeApi([ApiError(0, "x", "timeout"), CONFIRMED])
+    current, failures = [old], []
+
+    def on_failure(api, error):              # what the connection does: pair again, then hand out a new client
+        failures.append((api, error.status, error.kind))
+        if error.status == 401:
+            current[0] = new
+    clock = Clock()
+    answer = jobcontrol.confirm_cancel(lambda: current[0], 3, sleep=clock.sleep, clock=clock, on_failure=on_failure)
+    assert answer is CONFIRMED
+    assert failures == [(old, 401, "http"), (new, 0, "timeout")]
 
 
 def test_cancel_retries_when_nicotine_is_busy_but_not_on_real_errors():

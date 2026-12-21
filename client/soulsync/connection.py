@@ -33,6 +33,8 @@ ERROR = "error"
 
 HEALTH_TIMEOUT = 8         # seconds for one health-check ping
 HEALTH_ATTEMPTS = 2
+POLL_S = 0.25              # how often the supervisor looks at the SSH process and at requested checks
+STOP_TIMEOUT = 5           # seconds the app waits for the tunnel to be cleaned up when it exits
 MAX_SESSIONS = 8           # concurrent SSH sessions per tunnel (sshd allows 10 by default, incl. the master's)
 ORPHAN_GRACE_S = 3         # after the app closed a request: time for the reply to finish before the session ends
 
@@ -172,8 +174,18 @@ class StdioRelay:
                 proc.kill()
 
 
+class _Interrupted(Exception):
+    """A reconnect or stop was requested while the supervisor was busy with the current connection."""
+
+
 class Connection:
-    """Keeps a tunnel + authenticated API client alive in a background thread."""
+    """Keeps a tunnel + authenticated API client alive in a background thread, the supervisor.
+
+    The supervisor alone opens, checks and closes the tunnel.  Everything else
+    (failed requests, changed settings, the app closing) only leaves a request:
+    ``reconnect()``, ``request_failed()`` or ``stop()``.  Requests that arrive
+    together are answered by one check or one new connection.
+    """
 
     def __init__(self, config, on_change=None):
         self.config = config
@@ -186,12 +198,10 @@ class Connection:
         self._control_dir = None
         self._thread = None
         self._stop = threading.Event()
-        self._wake = threading.Event()
-        self._lock = threading.Lock()
-        self._checking = False     # a health check is running
-        self._generation = 0       # counts connections, so a late check can't tear down a newer one
+        self._interrupt = threading.Event()     # end the current connection (attempt) now: reconnect or stop
+        self._check = threading.Event()         # a request failed: is the connection still healthy?
 
-    # Public #
+    # Public: requests to the supervisor (any thread) #
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -202,74 +212,42 @@ class Connection:
         self._thread = threading.Thread(target=self._run, name="SoulSyncConnection", daemon=True)
         self._thread.start()
 
-    def stop(self):
+    def stop(self, timeout=STOP_TIMEOUT):
+        """Close the connection.  Waits for the supervisor to clean up, but never longer than *timeout* seconds."""
         self._stop.set()
-        self._wake.set()
-        self._kill_tunnel()
+        self._interrupt.set()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout)
         if self._control_dir and os.path.isdir(self._control_dir):
             shutil.rmtree(self._control_dir, ignore_errors=True)
             self._control_dir = None
 
     def reconnect(self):
-        self._kill_tunnel()
-        self._wake.set()
+        """Connect again with the current settings, also when a connection is just being made."""
+        self._interrupt.set()
 
-    def check_health(self, on_result=None):
-        """A request failed (timeout or broken connection): is the connection itself still healthy?
+    def request_failed(self, api, error):
+        """A request made through *api* failed with *error*: does the connection need attention?
 
-        Pings the bridge with a fresh, short request.  Only if that fails too is
-        the tunnel rebuilt; a slow or interrupted request alone never tears down
-        the connection (which would also break every other request in flight).
-        A ping that fails while every SSH session is in use (requests are
-        queued) means "busy", not "broken": nothing is torn down.  A dead
-        network still ends the SSH master through its keepalives (about 45 s),
-        and the connection loop then reconnects.
+        * 401: the token changed on the server, so connect (and pair) again.
+        * A timeout or broken connection: check the connection.  Only a failed
+          check rebuilds the tunnel; one slow or broken request never does
+          (that would also break every other request in flight).
 
-        Runs in the background, one check at a time.  *on_result(healthy)* is
-        called from that thread: True or False, or None if nothing was decided
-        (a check was already running, the app isn't connected, or the
-        connection is busy).
+        A late failure from an earlier connection says nothing about the current one and is ignored.
         """
-        with self._lock:
-            if self._checking or self.state != CONNECTED or self.api is None:
-                busy = True
-            else:
-                busy, self._checking = False, True
-                api, generation, relay = self.api, self._generation, self._relay
-        if busy:
-            if on_result:
-                on_result(None)
+        if api is None or api is not self.api or not isinstance(error, ApiError):
             return
-
-        def check():
-            healthy = False
-            try:
-                for attempt in range(HEALTH_ATTEMPTS):
-                    try:
-                        BridgeApi(api.base_url, None).ping(timeout=HEALTH_TIMEOUT)
-                        healthy = True
-                        break
-                    except ApiError:
-                        if attempt + 1 < HEALTH_ATTEMPTS and not self._stop.wait(1.0):
-                            continue
-                if not healthy and relay is not None and relay.waiting > 0:
-                    healthy = None             # every session busy: slow, not broken
-                elif not healthy and generation == self._generation and not self._stop.is_set():
-                    self._set_state(ERROR, "Connection to the server lost — reconnecting…")
-                    self.reconnect()
-            finally:
-                with self._lock:
-                    self._checking = False
-            if on_result:
-                on_result(healthy)
-
-        threading.Thread(target=check, name="SoulSyncHealth", daemon=True).start()
+        if error.status == 401:
+            self.reconnect()
+        elif error.kind in ("timeout", "connection"):
+            self._check.set()
 
     @property
     def connected(self):
         return self.state == CONNECTED and self.api is not None
 
-    # Internals #
+    # Internals (supervisor thread only, except fetch_token) #
 
     def _set_state(self, state, message):
         self.state = state
@@ -283,9 +261,8 @@ class Connection:
                 pass
 
     def _kill_tunnel(self):
-        with self._lock:
-            proc, self._proc = self._proc, None
-            relay, self._relay = self._relay, None
+        proc, self._proc = self._proc, None
+        relay, self._relay = self._relay, None
         if relay is not None:
             relay.close()
         if proc is not None and proc.poll() is None:
@@ -340,28 +317,26 @@ class Connection:
             os.unlink(control)
         master = subprocess.Popen(self._ssh_base("-M", "-N", "-o", "ControlMaster=yes", "-o", "ControlPersist=no"),
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        with self._lock:
-            self._proc = master
+        self._proc = master
         deadline = time.time() + 20
         while not os.path.exists(control):
             if master.poll() is not None:
                 error = master.stderr.read().decode("utf-8", "replace").strip().splitlines()
                 raise RuntimeError(error[-1] if error else "SSH connection closed")
-            if time.time() > deadline or self._stop.is_set():
+            if time.time() > deadline:
                 raise RuntimeError("SSH connection timed out")
-            time.sleep(0.1)
+            self._pause(0.1)
         relay = StdioRelay(self._ssh_base("-o", "ControlMaster=no") + ["connect"])
-        with self._lock:
-            self._relay = relay
+        self._relay = relay
         base = f"http://127.0.0.1:{relay.port}"
         last_error = None
-        while time.time() < deadline and not self._stop.is_set():
+        while time.time() < deadline:
             try:
-                BridgeApi(base, None).ping()
+                self._ask(BridgeApi(base, None).ping)
                 return base
             except ApiError as error:
                 last_error = error
-                time.sleep(0.5)
+                self._pause(0.5)
         raise RuntimeError(f"Bridge not reachable ({last_error or 'timeout'}). "
                            "Is Nicotine+ running with the SoulSync Bridge plugin enabled?")
 
@@ -382,38 +357,94 @@ class Connection:
                 raise
         return api
 
+    def _pause(self, seconds):
+        if self._interrupt.wait(seconds):
+            raise _Interrupted
+
+    def _ask(self, func, *args):
+        """Run a blocking request, but stay responsive: a reconnect or stop ends the wait at once.
+
+        The request then runs into the closed tunnel in its own thread, and nobody looks at its result.
+        """
+        box = {}
+        finished = threading.Event()
+
+        def work():
+            try:
+                box["result"] = func(*args)
+            except Exception as error:  # pylint: disable=broad-except
+                box["error"] = error
+            finished.set()
+
+        threading.Thread(target=work, name="SoulSyncProbe", daemon=True).start()
+        while not finished.wait(0.05):
+            if self._interrupt.is_set():
+                raise _Interrupted
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
     def _run(self):
         backoff = 2
-        while not self._stop.is_set():
-            self._wake.clear()
+        while True:
+            # Requests made up to here are answered by the connection made now
+            self._interrupt.clear()
+            self._check.clear()
+            if self._stop.is_set():
+                break
             if self.config.needs_setup:
                 self._set_state(ERROR, "Server not set up yet — open Settings → Connection")
-                self._wake.wait()
+                self._interrupt.wait()
                 continue
+            failure = None
             try:
                 self._set_state(CONNECTING, "Connecting to server…")
                 if self.config.connection == "direct":
                     base = self.config.direct_url
-                    BridgeApi(base, None).ping()
+                    self._ask(BridgeApi(base, None).ping)
                 else:
                     base = self._open_tunnel()
-                self.api = self._authenticate(base)
-                self._generation += 1
+                self.api = self._ask(self._authenticate, base)
                 where = self.config.host if self.config.connection == "ssh" else base
                 self._set_state(CONNECTED, f"Connected to {where}")
                 backoff = 2
-                # Supervise
-                while not self._stop.is_set() and not self._wake.is_set():
-                    proc = self._proc
-                    if self.config.connection == "ssh" and (proc is None or proc.poll() is not None):
-                        raise RuntimeError("SSH connection closed")
-                    self._wake.wait(2)
+                self._supervise()
+            except _Interrupted:
+                pass
             except (RuntimeError, ApiError, OSError, subprocess.SubprocessError) as error:
-                self._kill_tunnel()
-                if self._stop.is_set():
-                    break
-                self._set_state(ERROR, f"{error} — retrying in {backoff}s")
-                self._wake.wait(backoff)
-                backoff = min(backoff * 2, 30)
-        self._kill_tunnel()
+                failure = error
+            self._kill_tunnel()
+            if failure is not None and not self._stop.is_set():
+                self._set_state(ERROR, f"{failure} — retrying in {backoff}s")
+                backoff = 2 if self._interrupt.wait(backoff) else min(backoff * 2, 30)
         self._set_state(DISCONNECTED, "Disconnected")
+
+    def _supervise(self):
+        """Watch the current connection.  Returns when it was found dead by a health check."""
+        while True:
+            if self.config.connection == "ssh" and (self._proc is None or self._proc.poll() is not None):
+                raise RuntimeError("SSH connection closed")
+            if self._check.is_set():
+                if not self._healthy():
+                    self._set_state(ERROR, "Connection to the server lost — reconnecting…")
+                    return
+                self._check.clear()       # also answers the failures reported while checking
+            self._pause(POLL_S)
+
+    def _healthy(self):
+        """Does the bridge answer a fresh, short request?
+
+        A ping that fails while every SSH session is in use (requests are
+        queued) means "busy", not "broken".  A dead network still ends the SSH
+        master through its keepalives (about 45 s).
+        """
+        ping = BridgeApi(self.api.base_url, None).ping
+        for attempt in range(HEALTH_ATTEMPTS):
+            if attempt:
+                self._pause(1.0)
+            try:
+                self._ask(ping, HEALTH_TIMEOUT)
+                return True
+            except ApiError:
+                pass
+        return self._relay is not None and self._relay.waiting > 0
