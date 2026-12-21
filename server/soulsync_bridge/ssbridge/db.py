@@ -238,6 +238,11 @@ class Database:
     def get_track(self, track_id):
         return self.query_one("SELECT * FROM job_tracks WHERE id = ?", (track_id,))
 
+    def waiting_to_download(self, except_job):
+        """Tracks of the other confirmed jobs that wait for a free download slot."""
+        return self.query("SELECT * FROM job_tracks WHERE state = 'ready' AND job_id != ? AND job_id IN "
+                          "(SELECT id FROM jobs WHERE status IN ('running', 'paused'))", (except_job,))
+
     def track_counts(self, job_id):
         rows = self.query("SELECT state, COUNT(*) AS n FROM job_tracks WHERE job_id = ? GROUP BY state", (job_id,))
         return {row["state"]: row["n"] for row in rows}

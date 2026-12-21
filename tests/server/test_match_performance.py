@@ -95,11 +95,11 @@ def test_title_index_handles_empty_and_tiny_titles():
 
 # Same results as before, at realistic size #
 
-@pytest.mark.parametrize("size", [300, 1455])
-def test_results_identical_to_comparing_with_every_title(data, size):
+@pytest.mark.parametrize("size, part", [(300, 0)] + [(1455, part) for part in range(4)])      # parts can run in parallel
+def test_results_identical_to_comparing_with_every_title(data, size, part):
     index = data["index"]
     fuzzy_used = 0
-    for track in data["playlists"][size]:
+    for track in data["playlists"][size][part::4 if size == 1455 else 1]:
         fast = index.match(realistic.wanted(track), 4.0)
         assert summary(fast) == summary(reference_match(index, track)), track["title"]
         fuzzy_used += fast["status"] != "missing" and fast["entry"]["key"] != textmatch.norm(

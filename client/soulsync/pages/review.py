@@ -333,12 +333,14 @@ class ReviewView:
 
         for key, card in self.cards.items():
             card.set_value(counts.get(key, 0))
-        self.unchecked_box.set_visible(status == "review" and counts["not_checked"] > 0)
+        self.unchecked_box.set_visible(status not in ("analyzing", "cancelled") and counts["not_checked"] > 0)
         if counts["not_checked"]:
             self.unchecked_label.set_text(
                 f"{counts['not_checked']} song{'s were' if counts['not_checked'] != 1 else ' was'} not checked, because "
                 "Soulseek stopped delivering search results. "
-                + ("You can download the songs that were found now and check the rest later."
+                + ("Checking them again opens a separate review; nothing of it is downloaded until you confirm it."
+                   if not pre_download else
+                   "You can download the songs that were found now and check the rest later."
                    if counts["download"] else "Check them again when Soulseek works (see Troubleshooting)."))
 
         report = plan.get("import")
@@ -566,7 +568,7 @@ class ReviewView:
 
     def _check_remaining(self):
         job_id = self.job_id
-        self.page.call(lambda api: api.job_action(job_id, "check_remaining"), self._after_change)
+        self.page.check_remaining(job_id)
 
     def _cancel(self):
         job_id = self.job_id
@@ -602,8 +604,8 @@ class ReviewView:
             lines.append(f"{counts['not_found']} track{'s were' if counts['not_found'] != 1 else ' was'} not found.")
         if counts["not_checked"]:
             lines.append(f"{counts['not_checked']} track{'s were' if counts['not_checked'] != 1 else ' was'} not "
-                         "checked, because Soulseek delivered no search results. They are not downloaded; you can check "
-                         "them later.")
+                         "checked, because Soulseek delivered no search results. They are not downloaded; when you "
+                         "check them later, they get their own review.")
         report = plan.get("import")
         if report and not report.get("complete"):
             lines.insert(0, f"The playlist is incomplete — {report.get('message')}. Only the imported tracks "

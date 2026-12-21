@@ -35,6 +35,7 @@ import time
 
 from . import audio
 from . import downloads as dl
+from . import followup
 from . import textmatch
 from .searchhealth import PAUSE, STOP, SearchHealth
 from .util import guard, log
@@ -106,6 +107,12 @@ def _candidate_view(cand, index, duration_ms, ceiling):
             "kind": quality.get("kind"), "flags": quality.get("flags") or [], "score": cand.get("score"),
             "reasons": cand.get("reasons") or [], "free_slot": cand.get("free_slot"), "queue": cand.get("queue"),
             "size": size, "exact": exact, "allowed": audio.within_ceiling(quality, ceiling)}
+
+
+def _largest(track):
+    """Size of the largest source a track may be downloaded from (0 if unknown)."""
+    sizes = [audio.candidate_size(cand, track.get("duration_ms"))[0] for cand in track.get("candidates") or []]
+    return max((size for size in sizes if size), default=0)
 
 
 def _identity(row):
@@ -238,7 +245,7 @@ class PlaylistEngine:
         return added
 
     def action(self, job_id, action):
-        """Returns the report of a cancel (see _cancel), else None."""
+        """Returns what the app's reply needs beyond the job: the report of a cancel, the id of a follow-up review."""
         job = self.db.get_job(job_id)
         if job is None:
             raise KeyError("No such job")
@@ -248,7 +255,12 @@ class PlaylistEngine:
         elif action == "resume" and job["status"] in ("paused", "completed"):
             self.db.update("jobs", job_id, {"status": "running"})
         elif action == "cancel":
-            return self._cancel(job)
+            return {"cancel": self._cancel(job)}
+        elif action == "check_remaining" and job["status"] in ("running", "paused", "completed"):
+            songs = [track for track in self.db.job_tracks(job_id) if track["state"] == "not_checked"]
+            if not songs:
+                raise ValueError("Every song of this playlist was checked")
+            return {"follow_up": self._to_follow_up(job, songs, "Checking again")}
         elif action == "check_remaining" and job["status"] == REVIEW:
             # Only the songs Soulseek gave no answer for, each with a fresh start; everything else in the review
             # (found songs, chosen sources, decisions) stays as it is
@@ -272,7 +284,13 @@ class PlaylistEngine:
             self.db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
         else:
             raise ValueError(f"Action '{action}' not possible for a {job['status']} job")
-        return None
+        return {}
+
+    def _to_follow_up(self, job, tracks, detail):
+        review_id = followup.move_songs(self.db, job, tracks, detail)
+        log("Playlist job %s: %d song(s) moved to the follow-up review %s", job["id"], len(tracks), review_id,
+            to_nicotine=True)
+        return review_id
 
     def _cancel(self, job):
         """Stop everything of a job.  Returns what is still active: the app reports a cancel only when it is complete.
@@ -911,14 +929,12 @@ class PlaylistEngine:
             if category == "download":
                 candidates = track["candidates"]
                 chosen = _candidate_view(candidates[0], None, track.get("duration_ms"), ceiling)
-                sizes = [audio.candidate_size(cand, track.get("duration_ms"))[0] for cand in candidates]
-                known = [value for value in sizes if value]
                 if chosen["size"] is None:
                     size["unknown_tracks"] += 1
                 else:
                     size["exact" if chosen["exact"] else "estimated"] += chosen["size"]
                     size["exact_tracks" if chosen["exact"] else "estimated_tracks"] += 1
-                largest = max(known) if known else 0
+                largest = _largest(track)
                 size["max_total"] += largest
                 per_track_max.append(largest)
 
@@ -940,6 +956,8 @@ class PlaylistEngine:
                 items.append(item)
 
         size["total"] = size["exact"] + size["estimated"]
+        # Songs other confirmed playlists still have to download: promised, but not yet known to the space guard
+        promised = sum(_largest(track) for track in self.db.waiting_to_download(except_job=job_id))
         parallel = max(1, int(settings["max_parallel_downloads"]))
         in_flight = sum(sorted(per_track_max, reverse=True)[:parallel])
         analysed = counts["total"] - counts["pending"]
@@ -947,7 +965,7 @@ class PlaylistEngine:
         result = {
             "job": self.public_job(job), "ceiling": ceiling, "counts": counts, "size": size,
             "import": (job.get("meta") or {}).get("import"),
-            "space": self.downloads.plan_space(size["max_total"], in_flight),
+            "space": self.downloads.plan_space(size["max_total"], in_flight, promised),
             "progress": {"analysed": analysed, "total": counts["total"], "searching": searching,
                          "eta_s": round(counts["pending"] * per_search) if job["status"] == ANALYZING else 0,
                          "message": self.message if job["status"] == ANALYZING else None},

@@ -380,6 +380,16 @@ class PlaylistPage(Page):
         self.review.set_job(job_id)
         self.view_stack.set_visible_child_name("review")
 
+    def check_remaining(self, job_id):
+        """Search for the songs Soulseek gave no answer for: in the same review, or in a follow-up once confirmed."""
+        def done(job):
+            follow_up = job.get("follow_up")
+            if follow_up:
+                self.toast("The remaining songs have their own review now. Nothing is downloaded until you confirm it.")
+            self.show_review(follow_up or job_id)
+
+        self.call(lambda api: api.job_action(job_id, "check_remaining"), done)
+
     def show_job(self, job_id):
         self.selected_job = job_id
         self.view_stack.set_visible_child_name("jobs")
@@ -455,7 +465,7 @@ class PlaylistPage(Page):
         actions.append(review_button)
         self.job_buttons["review"] = review_button
         for action, label in (("pause", "Pause"), ("resume", "Resume"), ("retry_failed", "Retry failed"),
-                              ("cancel", "Cancel"), ("delete", "Remove")):
+                              ("check_remaining", "Check remaining songs"), ("cancel", "Cancel"), ("delete", "Remove")):
             button = Gtk.Button(label=label)
             if action == "cancel":
                 button.add_css_class("destructive-action")
@@ -643,6 +653,8 @@ class PlaylistPage(Page):
         self.job_buttons["resume"].set_visible(status in ("paused", "completed"))
         self.job_buttons["retry_failed"].set_sensitive(counts["failed"] + counts.get("cancelled", 0) > 0)
         self.job_buttons["retry_failed"].set_visible(status not in PRE_DOWNLOAD)
+        self.job_buttons["check_remaining"].set_visible(status in ("running", "paused", "completed")
+                                                        and counts["not_checked"] > 0)
         self.job_buttons["cancel"].set_visible(status in ("running", "paused") + PRE_DOWNLOAD)
         self.job_buttons["delete"].set_visible(status in ("cancelled", "completed"))
         self.job_tracks.set_rows((track["id"], track) for track in job.get("tracks") or [])
@@ -700,6 +712,9 @@ class PlaylistPage(Page):
             self._refresh_jobs()
             self._refresh_job()
 
+        if action == "check_remaining":
+            self.check_remaining(job_id)
+            return
         if action == "cancel":
             self.window.cancel_job(job_id, done)      # reported only once the server confirms it
             return

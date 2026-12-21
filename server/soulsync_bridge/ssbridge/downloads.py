@@ -121,18 +121,20 @@ class DownloadManager:
     def space_ok(self, extra):
         return self._free() - self._reserved() - extra >= self._min_free()
 
-    def plan_space(self, total_bytes, in_flight_bytes=0):
+    def plan_space(self, total_bytes, in_flight_bytes=0, promised_bytes=0):
         """Would downloading *total_bytes* more keep the reserve? (whole-playlist check, read-only)
 
         The whole amount must fit on the destination drive.  Nicotine+'s
         incomplete folder only holds the files that are downloading at the same
         time (*in_flight_bytes*), so when it is on another filesystem it is
         checked for that amount only.  Space still owed to downloads that are
-        already running is counted on both.
+        already running is counted on both.  *promised_bytes*: songs of other
+        confirmed playlists that have not started yet.
         """
         settings = self._get_settings()
         min_free = self._min_free()
-        reserved = self._reserved()
+        running = self._reserved()
+        reserved = running + int(promised_bytes)
         drive = self.dest_status()
         result = {"min_free": min_free, "reserved": reserved, "total": int(total_bytes),
                   "drive": drive.get("label"), "drive_online": bool(drive.get("online")),
@@ -150,7 +152,7 @@ class DownloadManager:
         if after < min_free:
             result["problems"].append(
                 f"Needs {_gb(total_bytes)}; the {drive.get('label') or 'download'} drive has {_gb(free)} free"
-                + (f" ({_gb(reserved)} still owed to running downloads)" if reserved else "")
+                + (f" ({_gb(reserved)} still owed to other downloads)" if reserved else "")
                 + f", so {_gb(max(0, after))} would remain — below the {_gb(min_free)} reserve. "
                 f"Deselect tracks or choose a lower quality (about {_gb(min_free - after)} less needed).")
 
@@ -159,7 +161,7 @@ class DownloadManager:
             try:
                 if not same_filesystem(incomplete, settings["dest_root"]):
                     incomplete_free = free_bytes(incomplete)
-                    incomplete_after = incomplete_free - reserved - int(in_flight_bytes)
+                    incomplete_after = incomplete_free - running - int(in_flight_bytes)
                     result["incomplete"] = {"free": incomplete_free, "needed": int(in_flight_bytes),
                                             "after": incomplete_after}
                     if incomplete_after < min_free:

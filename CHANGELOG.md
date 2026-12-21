@@ -20,6 +20,8 @@ All notable changes to SoulSync are recorded here. The format follows [Keep a Ch
 - The review no longer sends every track's candidate list with each refresh (6 MB per refresh for a 1,455-track playlist); the list is loaded for the selected track only.
 
 ### Added
+- **Follow-up reviews.** Songs that were not checked can be checked after the playlist is confirmed too. They move to a linked review, "*Playlist* (remaining songs)", with its own space estimate, and nothing of it is downloaded until you confirm it. A playlist has at most one open follow-up review. The first playlist keeps its songs, sources and downloads.
+- The space check of a review counts songs that other confirmed playlists still have to download, not only the downloads that are already running.
 - **Check remaining songs.** When Soulseek stopped delivering results during an analysis, the review shows how many songs were not checked and searches for just those when you ask. Found songs, chosen sources and your other decisions stay as they are. The songs that were found can be downloaded without waiting for the rest.
 - `scripts/bench_match.py` benchmarks library matching on synthetic data (or, locally, on an export of your own library).
 - **Complete playlist import** through the Apple Music API with your own (optional) developer token — tested against a simulated API; to be verified against Apple once a token is available: pages of 100 until Apple's reported total is reached (also when Apple leaves out the `next` link), three attempts per page for timeouts, interrupted connections and HTTP 429/5xx, ISRC, track and disc numbers.

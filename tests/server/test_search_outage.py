@@ -338,3 +338,96 @@ def test_found_songs_can_be_downloaded_without_the_rest(env):
     tracks = env.service.db.job_tracks(job)
     assert {track["state"] for track in tracks[:2]} <= {"ready", "downloading"}
     assert {track["state"] for track in tracks[2:]} == {"not_checked"}
+
+
+# ... and after it: a follow-up review #
+
+def confirm(env, job):
+    status, body = env.api.call("POST", f"/api/jobs/{job}/confirm", {})
+    assert status == 200, body
+    return body
+
+
+def test_remaining_songs_of_a_confirmed_playlist_get_their_own_review(env):
+    job = review_after_outage(env)
+    env.service.engine.set_quality(job, "lossless")
+    confirm(env, job)
+    run_engine(env, 1)
+    confirmed = env.service.db.job_tracks(job)[:2]
+    status, body = act(env, job, "check_remaining")
+    assert status == 200
+    follow_up = body["follow_up"]
+    review = env.service.db.get_job(follow_up)
+    assert review["name"] == "Big (remaining songs)" and review["meta"]["follow_up_of"] == job
+    assert review["meta"]["ceiling"] == "lossless", "the quality limit chosen for the playlist"
+    moved = env.service.db.job_tracks(follow_up)
+    assert [track["idx"] for track in moved] == list(range(2, len(NEW_SONGS))), "moved, with their position"
+    kept = env.service.db.job_tracks(job)
+    assert [(t["id"], t["candidates"], t["download_id"]) for t in kept] == \
+        [(t["id"], t["candidates"], t["download_id"]) for t in confirmed]
+
+    finish(env, follow_up, respond=lambda track: answer(env, track))
+    run_engine(env, 5)
+    assert states(env, follow_up) == {"ready": len(NEW_SONGS) - 2}
+    assert {record["job_id"] for record in env.service.db.downloads()} == {job}, "nothing before its confirmation"
+    confirm(env, follow_up)
+    run_engine(env, 5)
+    assert follow_up in {record["job_id"] for record in env.service.db.downloads()}
+
+
+def test_a_playlist_has_only_one_open_follow_up_review(env):
+    job = review_after_outage(env)
+    confirm(env, job)
+    follow_up = act(env, job, "check_remaining")[1]["follow_up"]
+    assert act(env, job, "check_remaining")[0] == 400, "nothing left to check"
+    late = env.service.db.job_tracks(job)[1]
+    env.service.db.update("job_tracks", late["id"], {"state": "not_checked"})
+    assert act(env, job, "check_remaining")[1]["follow_up"] == follow_up
+    assert len(env.service.db.jobs()) == 2 and len(env.service.db.job_tracks(follow_up)) == len(NEW_SONGS) - 1
+
+    # Another outage: checked again in the same review.  Once that is confirmed, its rest gets a new one.
+    finish(env, follow_up)
+    assert "follow_up" not in act(env, follow_up, "check_remaining")[1]
+    env.service.tick()
+    answer(env, searching_tracks(env)[0])
+    finish(env, follow_up)
+    confirm(env, follow_up)
+    third = act(env, follow_up, "check_remaining")[1]["follow_up"]
+    assert third not in (job, follow_up)
+    third = env.service.db.get_job(third)
+    assert third["name"] == "Big (remaining songs)" and third["meta"]["follow_up_of"] == job
+    everything = [track["idx"] for j in env.service.db.jobs() for track in env.service.db.job_tracks(j["id"])]
+    assert sorted(everything) == list(range(len(NEW_SONGS))), "every song is in exactly one place"
+
+
+def test_a_follow_up_review_survives_a_restart(env):
+    job = review_after_outage(env)
+    confirm(env, job)
+    follow_up = act(env, job, "check_remaining")[1]["follow_up"]
+    env.service.stop()
+    service = Service(env.core, env.events, data_dir=env.service.data_dir, probe=env.service.probe)
+    env.service = service
+    service.start()
+    try:
+        service.library._thread.join(30)
+        use_clock(env)
+        finish(env, follow_up, respond=lambda track: answer(env, track))
+        assert states(env, follow_up) == {"ready": len(NEW_SONGS) - 2}
+        assert follow_up not in {record["job_id"] for record in service.db.downloads()}
+    finally:
+        service.stop()
+
+
+def test_the_space_check_counts_songs_other_playlists_still_have_to_download(env):
+    env.service.settings.update({"max_parallel_downloads": 1})
+    job = create(env, NEW_SONGS[:4])
+    finish(env, job, respond=lambda track: answer(env, track))
+    second = create(env, NEW_SONGS[4:])
+    finish(env, second, respond=lambda track: answer(env, track))
+    before = env.api.call("GET", f"/api/jobs/{second}/review")[1]["space"]
+    confirm(env, job)
+    space = env.api.call("GET", f"/api/jobs/{second}/review")[1]["space"]
+    assert before["after"] - space["after"] == 4 * 30 * MB
+    run_engine(env, 1)
+    space = env.api.call("GET", f"/api/jobs/{second}/review")[1]["space"]
+    assert before["after"] - space["after"] == 4 * 30 * MB, "the same once some of them are downloading"
