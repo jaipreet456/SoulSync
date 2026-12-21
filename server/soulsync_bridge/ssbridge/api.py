@@ -91,12 +91,18 @@ class ApiServer:
 
             def _send(self, status, payload):
                 body = json.dumps(payload, default=str).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    # The app stopped waiting (its time limit, or the connection dropped).  Whatever the request
+                    # changed has been done; only the reply is lost.  Not an error of the bridge.
+                    self.close_connection = True
+                    log("API %s %s: the app was no longer waiting for the reply", self.command, urlparse(self.path).path)
 
             def _authorized(self):
                 header = self.headers.get("Authorization", "")
@@ -118,15 +124,7 @@ class ApiServer:
 
             def _handle(self, method):
                 started = time.monotonic()
-                try:
-                    self._dispatch(method)
-                except (BrokenPipeError, ConnectionResetError):
-                    # The app stopped waiting (its time limit, or the connection dropped).  Whatever the request
-                    # changed has been done; only the reply is lost.  Not an error of the bridge.
-                    self.close_connection = True
-                    log("API %s %s: the app was no longer waiting for the reply (after %.1f s)",
-                        method, urlparse(self.path).path, time.monotonic() - started)
-                    return
+                self._dispatch(method)
                 elapsed = time.monotonic() - started
                 if elapsed >= SLOW_REQUEST_S:
                     log("API %s %s took %.1f s", method, urlparse(self.path).path, elapsed)
@@ -147,8 +145,6 @@ class ApiServer:
                     self._send(400, {"error": str(error).strip("'\"")})
                 except TimeoutError as error:
                     self._send(503, {"error": str(error)})
-                except (BrokenPipeError, ConnectionResetError):
-                    raise
                 except Exception as error:  # pylint: disable=broad-except
                     log_exception(f"API {method} {urlparse(self.path).path}")
                     self._send(500, {"error": f"Internal error: {error}"})

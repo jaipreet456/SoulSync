@@ -88,8 +88,8 @@ class BridgeApi:
     def get(self, path, **query):
         return self.request("GET", path, query=query or None)
 
-    def post(self, path, body=None):
-        return self.request("POST", path, body=body if body is not None else {})
+    def post(self, path, body=None, timeout=None):
+        return self.request("POST", path, body=body if body is not None else {}, timeout=timeout)
 
     def put(self, path, body):
         return self.request("PUT", path, body=body)
@@ -124,11 +124,10 @@ class BridgeApi:
         return self.get("/api/downloads", status=",".join(statuses) if statuses else None, limit=limit)
 
     def create_downloads(self, items):
-        return self.request("POST", "/api/downloads", body={"items": items}, timeout=ACTION_TIMEOUT)
+        return self.post("/api/downloads", {"items": items}, timeout=ACTION_TIMEOUT)
 
     def download_action(self, action, ids):
-        return self.request("POST", "/api/downloads/action", body={"action": action, "ids": list(ids)},
-                            timeout=ACTION_TIMEOUT)
+        return self.post("/api/downloads/action", {"action": action, "ids": list(ids)}, timeout=ACTION_TIMEOUT)
 
     def nicotine_downloads(self):
         return self.get("/api/nicotine/downloads")
@@ -156,8 +155,7 @@ class BridgeApi:
         becomes one long request; ``index`` in the results refers to *tracks*."""
         results, state = [], None
         for start in range(0, len(tracks), batch):
-            answer = self.request("POST", "/api/library/match", body={"tracks": tracks[start:start + batch]},
-                                  timeout=timeout)
+            answer = self.post("/api/library/match", {"tracks": tracks[start:start + batch]}, timeout=timeout)
             for item in answer.get("results") or []:
                 results.append(dict(item, index=item["index"] + start))
             state = answer.get("library_state")
@@ -175,29 +173,27 @@ class BridgeApi:
         return self.get(f"/api/jobs/{job_id}")
 
     def job_action(self, job_id, action, timeout=ACTION_TIMEOUT):
-        return self.request("POST", f"/api/jobs/{job_id}/action", body={"action": action}, timeout=timeout)
+        return self.post(f"/api/jobs/{job_id}/action", {"action": action}, timeout=timeout)
 
     def job_track_action(self, job_id, track_id, action, candidate=None):
         body = {"action": action}
         if candidate is not None:
             body["candidate"] = candidate
-        return self.request("POST", f"/api/jobs/{job_id}/tracks/{track_id}/action", body=body,
-                            timeout=ACTION_TIMEOUT)
+        return self.post(f"/api/jobs/{job_id}/tracks/{track_id}/action", body, timeout=ACTION_TIMEOUT)
 
     def job_review(self, job_id):
         return self.get(f"/api/jobs/{job_id}/review")
 
     def job_quality(self, job_id, ceiling):
-        return self.request("POST", f"/api/jobs/{job_id}/quality", body={"ceiling": ceiling}, timeout=ACTION_TIMEOUT)
+        return self.post(f"/api/jobs/{job_id}/quality", {"ceiling": ceiling}, timeout=ACTION_TIMEOUT)
 
     def job_confirm(self, job_id, accept_incomplete=False):
         """*accept_incomplete*: the user explicitly accepted downloading from an incompletely imported playlist."""
-        return self.request("POST", f"/api/jobs/{job_id}/confirm", body={"accept_incomplete": bool(accept_incomplete)},
-                            timeout=ACTION_TIMEOUT)
+        return self.post(f"/api/jobs/{job_id}/confirm", {"accept_incomplete": bool(accept_incomplete)},
+                         timeout=ACTION_TIMEOUT)
 
     def job_add_tracks(self, job_id, tracks, import_report=None):
-        return self.request("POST", f"/api/jobs/{job_id}/tracks", body={"tracks": tracks, "import": import_report},
-                            timeout=60)
+        return self.post(f"/api/jobs/{job_id}/tracks", {"tracks": tracks, "import": import_report}, timeout=60)
 
     def job_track_candidates(self, job_id, track_id):
         return self.get(f"/api/jobs/{job_id}/tracks/{track_id}/candidates")

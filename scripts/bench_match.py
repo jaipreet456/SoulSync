@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, "client"))
 sys.path.insert(0, os.path.join(ROOT, "tests", "server"))
 
 import realistic  # noqa: E402
+from ssbridge.library import FUZZY_TITLE  # noqa: E402
 
 
 def rows_from_export(path):
@@ -116,7 +117,7 @@ def main():
             from ssbridge import textmatch
 
             def scan_all(view, base, _key):
-                return [entry for entry in view[0] if textmatch.similarity(base, entry["base"]) >= 0.88]
+                return [entry for entry in view[0] if textmatch.similarity(base, entry["base"]) >= FUZZY_TITLE]
             index._fuzzy_candidates = scan_all
         drives = collections.Counter(row["root"] for row in rows)
         print(f"library: {len(index.entries)} tracks ({dict(drives)}), "
