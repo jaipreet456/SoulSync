@@ -8,7 +8,9 @@ generated audio file. Useful for working on the desktop client.
     .venv/bin/python scripts/dev_bridge.py --dir /tmp/soulsync-dev --port 47811
 
 Simulates two drives: an "SSD" collection and an "HDD" music folder holding the
-download folder. Send SIGUSR1 to unplug / plug in the simulated HDD.
+download folder. Send SIGUSR1 to unplug / plug in the simulated HDD, SIGUSR2 to
+stop / resume the delivery of search results (a Soulseek outage). --fast shortens
+the waiting times (searches, the pauses of an outage) for scripts/rehearse.py.
 
 Prints the API token; start the client with:
     SOULSYNC_TOKEN=<token> SOULSYNC_DIRECT_URL=http://127.0.0.1:47811 python -m soulsync
@@ -33,6 +35,7 @@ from drives import FakeProbe  # noqa: E402  pylint: disable=wrong-import-positio
 from fakes import FakeCore, search_response  # noqa: E402  pylint: disable=wrong-import-position
 from pynicotine.slskmessages import FileSearch  # noqa: E402
 from pynicotine.transfers import TransferStatus  # noqa: E402
+from ssbridge import searchhealth  # noqa: E402
 from ssbridge.service import Service  # noqa: E402
 
 MB = 1024 * 1024
@@ -111,6 +114,7 @@ class Simulator:
         self.pending = []
         self.seen = 0
         self.started = {}
+        self.outage = False
 
     def tick(self):
         now = time.time()
@@ -124,7 +128,8 @@ class Simulator:
         due = [item for item in self.pending if item[0] <= now]
         self.pending = [item for item in self.pending if item[0] > now]
         for _when, token, term in due:
-            self._respond(token, term)
+            if not self.outage:
+                self._respond(token, term)
 
         # Downloads
         for transfer in list(self.core.downloads.transfers.values()):
@@ -220,7 +225,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", required=True, help="Scratch folder for the simulated server")
     parser.add_argument("--port", type=int, default=47811)
+    parser.add_argument("--fast", action="store_true", help="short searches and outage pauses")
     args = parser.parse_args()
+    if args.fast:
+        searchhealth.PAUSES_S = (2, 2, 3, 3)
 
     base = os.path.abspath(args.dir)
     library = os.path.join(base, "ssd", "soulseek")
@@ -240,6 +248,8 @@ def main():
                              "dest_root": os.path.join(hdd_music, "SoulSync-Test"), "search_wait_s": 6.0,
                              "search_interval_s": 3.0, "queue_timeout_min": 1.0, "stall_timeout_min": 1.0},
                             from_api=False)
+    if args.fast:
+        service.settings._values.update(search_wait_s=2.0, search_interval_s=1.0)     # below the allowed minimum
     service.start()
     simulator = Simulator(core, events, service, samples)
     print(f"TOKEN={service.token}", flush=True)
@@ -253,17 +263,30 @@ def main():
             probe.mount(hdd)
             print("simulated HDD plugged in", flush=True)
 
+    def toggle_outage(*_):
+        simulator.outage = not simulator.outage
+        print("simulated Soulseek " + ("delivers no results" if simulator.outage else "delivers results"), flush=True)
+
     signal.signal(signal.SIGUSR1, toggle_hdd)
+    signal.signal(signal.SIGUSR2, toggle_outage)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)      # clean up like after Ctrl+C
+    busy = []            # how long each round of the "Nicotine+ main thread" took
     stop = threading.Event()
     try:
         while not stop.is_set():
+            began = time.perf_counter()
             events.run_pending()
+            busy.append((time.perf_counter() - began) * 1000)
             simulator.tick()
             time.sleep(0.1)
     except KeyboardInterrupt:
         pass
     finally:
         service.stop()
+        if busy:
+            busy.sort()
+            print(f"MAIN THREAD busy per round: median {busy[len(busy) // 2]:.1f} ms, "
+                  f"p99 {busy[len(busy) * 99 // 100]:.1f} ms, max {busy[-1]:.1f} ms ({len(busy)} rounds)", flush=True)
 
 
 if __name__ == "__main__":

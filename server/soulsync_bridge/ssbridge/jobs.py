@@ -503,8 +503,8 @@ class PlaylistEngine:
                     if guard(self._check_download, "check download")(self.db.get_track(row["id"]), settings):
                         downloading -= 1
 
-            # States after the work above.  Starting a download or search below only moves a track between
-            # unfinished states, so these stay valid for the completion check.
+            # States after the work above.  Starting a download or search below can still finish a track or move it
+            # to a follow-up review; the completion check then notices on the next tick.
             rows = self.db.job_track_states(job["id"])
 
             # A job that is being analysed never downloads: it waits for the user's confirmation

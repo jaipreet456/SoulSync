@@ -425,7 +425,7 @@ class PlaylistPage(Page):
     # ----- Jobs view ----- #
 
     def _build_jobs(self):
-        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=280, shrink_start_child=False)
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=250, shrink_start_child=False)
 
         self.jobs_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.jobs_list.add_css_class("navigation-sidebar")
@@ -472,7 +472,7 @@ class PlaylistPage(Page):
         actions.append(review_button)
         self.job_buttons["review"] = review_button
         for action, label in (("pause", "Pause"), ("resume", "Resume"), ("retry_failed", "Retry failed"),
-                              ("check_remaining", "Check remaining songs"), ("cancel", "Cancel"), ("delete", "Remove")):
+                              ("check_remaining", "Check remaining"), ("cancel", "Cancel"), ("delete", "Remove")):
             button = Gtk.Button(label=label)
             if action == "cancel":
                 button.add_css_class("destructive-action")
@@ -480,6 +480,8 @@ class PlaylistPage(Page):
             if action == "retry_failed":
                 button.set_tooltip_text("Tries the sources you approved again, if one is still usable. Songs without "
                                         "one are searched for again in a separate review.")
+            if action == "check_remaining":
+                button.set_tooltip_text("Searches for the songs that were not checked, in a separate review.")
             self.job_buttons[action] = button
             actions.append(button)
         head.append(actions)

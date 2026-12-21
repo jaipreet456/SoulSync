@@ -69,6 +69,7 @@ uv venv --system-site-packages .venv && .venv/bin/pip install nicotine-plus==3.3
 
 - `scripts/dev_bridge.py --dir /tmp/x --port 47811` runs the real bridge with a **simulated** Soulseek network. To point the app at it, run this from `client/`:
   `SOULSYNC_TOKEN=<printed token> SOULSYNC_DIRECT_URL=http://127.0.0.1:47811 python3 -m soulsync`. These overrides never touch your saved config or keyring.
+- `scripts/rehearse.py` checks a release against the same simulation, in a temporary folder and on its own port: outage, approved sources, follow-up review, cancel, free-space reserve. It takes about a minute.
 - `scripts/snapshot_ui.py OUT_DIR` renders each page to PNG against the dev bridge.
 - Machine-specific files (generated server script, personal notes) belong in `local/`, which git ignores.
 - Branching, releases and the pre-commit secret check: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Changes: [CHANGELOG.md](CHANGELOG.md).

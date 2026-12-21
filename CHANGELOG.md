@@ -20,6 +20,7 @@ All notable changes to SoulSync are recorded here. The format follows [Keep a Ch
 - The review no longer sends every track's candidate list with each refresh (6 MB per refresh for a 1,455-track playlist); the list is loaded for the selected track only.
 
 ### Added
+- `scripts/rehearse.py` rehearses a release on the machine it will run on, with a simulated Soulseek network, in a temporary folder and on its own port. `scripts/dev_bridge.py` can simulate a Soulseek outage (`SIGUSR2`). `scripts/bench_match.py --responsiveness` measures how long other threads wait while tracks are matched.
 - **Follow-up reviews.** Songs that were not checked can be checked after the playlist is confirmed too. They move to a linked review, "*Playlist* (remaining songs)", with its own space estimate, and nothing of it is downloaded until you confirm it. A playlist has at most one open follow-up review. The first playlist keeps its songs, sources and downloads.
 - The space check of a review counts songs that other confirmed playlists still have to download, not only the downloads that are already running.
 - **Check remaining songs.** When Soulseek stopped delivering results during an analysis, the review shows how many songs were not checked and searches for just those when you ask. Found songs, chosen sources and your other decisions stay as they are. The songs that were found can be downloaded without waiting for the rest.
