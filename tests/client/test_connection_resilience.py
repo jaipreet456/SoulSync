@@ -171,6 +171,24 @@ def test_many_concurrent_requests_queue_instead_of_failing(relay, backend):
     assert wait_until(lambda: relay.active_sessions == 0)
 
 
+def test_a_request_abandoned_in_the_queue_is_never_sent(relay, backend):
+    """The app was told "timed out" before the request left the laptop, so it must not run later."""
+    busy = [threading.Thread(target=_quietly, args=(api_for(relay).request, "GET", "/slow?seconds=2.5"),
+                             kwargs={"auth": False}) for _ in range(4)]
+    for thread in busy:
+        thread.start()
+    assert wait_until(lambda: relay.active_sessions == 4)
+    with pytest.raises(ApiError) as caught:
+        api_for(relay, timeout=0.5).request("GET", "/abandoned", auth=False)
+    assert caught.value.kind == "timeout"
+    assert wait_until(lambda: relay.waiting == 0, 1.5), "it leaves the queue although every session is busy"
+    for thread in busy:
+        thread.join(15)
+    assert api_for(relay).request("GET", "/after", auth=False)["path"] == "/after"
+    paths = [path for path, _ in backend.finished]
+    assert "/abandoned" not in paths and paths.count("/slow") == 4
+
+
 def test_closing_the_relay_leaves_no_processes(relay):
     threads = [threading.Thread(target=lambda: _quietly(api_for(relay).request, "GET", "/slow?seconds=5",
                                                        auth=False)) for _ in range(6)]

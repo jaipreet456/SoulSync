@@ -91,8 +91,13 @@ class MainThreadCaller:
 
         done = threading.Event()
         box = {}
+        lock = threading.Lock()
 
         def runner():
+            with lock:
+                if "abandoned" in box:
+                    return          # the caller was told it did not happen, so it must not happen later
+                box["started"] = True
             try:
                 box["result"] = func(*args, **kwargs)
             except Exception as error:  # pylint: disable=broad-except
@@ -103,7 +108,11 @@ class MainThreadCaller:
         self._invoke(runner)
 
         if not done.wait(timeout):
-            raise TimeoutError("Nicotine+ main thread did not respond in time")
+            with lock:
+                if "started" not in box:
+                    box["abandoned"] = True
+                    raise TimeoutError("Nicotine+ main thread did not respond in time; nothing was done")
+            raise TimeoutError("Nicotine+ main thread did not respond in time; it is still working on this")
 
         if "error" in box:
             raise box["error"]

@@ -1,10 +1,14 @@
-"""Cancelling a playlist job reliably (no GTK; used by the pages in a worker thread).
+"""Actions whose real outcome must be known (no GTK; used by the pages in a worker thread).
 
-A cancel only counts as done when the server confirms it: the job is
-cancelled and none of its tracks is still searching or transferring.  Cancel
-is idempotent on the server, so when a reply is lost (a timeout, a dropped
-connection, a reconnect) the app simply asks again until the confirmation
-arrives or the time limit passes.  It never reports success on its own.
+A lost reply (a timeout, a dropped connection, a reconnect) says nothing about
+whether the server did what it was asked:
+
+* A cancel only counts as done when the server confirms it: the job is
+  cancelled and none of its tracks is still searching or transferring.  Cancel
+  is idempotent on the server, so the app simply asks again until the
+  confirmation arrives or the time limit passes.
+* Starting downloads is never repeated.  The app asks the server for its
+  actual state instead and reports that.
 """
 
 import time
@@ -12,10 +16,110 @@ import time
 from .api import ApiError
 
 CANCEL_TIMEOUT = 120      # seconds to keep trying (also across a reconnect)
+STATE_TIMEOUT = 45        # seconds to look for the outcome of a start; longer than the server's own limit (30 s)
+STATE_INTERVAL = 2.0
 
 
 class CancelNotConfirmed(Exception):
     """The server did not confirm the cancel in time; the job may still be running."""
+
+
+class StartNotConfirmed(Exception):
+    """Downloads were requested, but the server doesn't show them; the text says what is known."""
+
+
+def _outcome_unknown(error):
+    """The request may or may not have been carried out."""
+    return error.kind != "http" or error.status >= 500
+
+
+def _look_until(get_api, look, timeout, sleep, clock):
+    """Call *look(api)* until it returns something true or *timeout* passes.
+
+    Returns (result, answered); *answered* tells whether the server answered the last time it was asked.
+    """
+    deadline = clock() + timeout
+    while True:
+        api, result, answered = get_api(), None, False
+        if api is not None:
+            try:
+                result, answered = look(api), True
+            except ApiError as error:
+                if not _outcome_unknown(error):
+                    raise
+        if result or clock() >= deadline:
+            return result, answered
+        sleep(STATE_INTERVAL)
+
+
+def _connected(get_api):
+    api = get_api()
+    if api is None:
+        raise ApiError(0, "Not connected to the server, so nothing was sent.", "connection")
+    return api
+
+
+def confirm_download(get_api, job_id, accept_incomplete=False, timeout=STATE_TIMEOUT, sleep=time.sleep,
+                     clock=time.monotonic):
+    """The user's "Download" for a reviewed playlist.  Returns the server's plan once the job is confirmed.
+
+    If the reply is lost, the server's state decides.  Raises ``StartNotConfirmed`` when it doesn't show the
+    playlist as started, and ``ApiError`` when the server refused.
+    """
+    api = _connected(get_api)
+    try:
+        return api.job_confirm(job_id, accept_incomplete=accept_incomplete)
+    except ApiError as error:
+        if not _outcome_unknown(error):
+            raise
+
+    def started(api):
+        plan = api.job_review(job_id)
+        return plan if plan["job"]["status"] in ("running", "paused", "completed") else None
+
+    plan, answered = _look_until(get_api, started, timeout, sleep, clock)
+    if plan:
+        return plan
+    raise StartNotConfirmed(
+        "The server didn't confirm in time, and it doesn't show this playlist as started, so nothing of it is "
+        "downloading. You can press Download again." if answered else
+        "The connection was lost before the server confirmed, so the download may have started. Check the playlist "
+        "once the app is connected again, before pressing Download again.")
+
+
+def start_downloads(get_api, items, timeout=STATE_TIMEOUT, sleep=time.sleep, clock=time.monotonic):
+    """Download files the user picked in Search.  Returns {"created", "errors"} like the server does.
+
+    If the reply is lost, the server's download list decides which files were queued; asking again could queue
+    them twice.  Raises ``StartNotConfirmed`` when none of them shows up.
+    """
+    api = _connected(get_api)
+    newest = max((record["id"] for record in api.downloads(limit=1)["downloads"]), default=0)
+    try:
+        return api.create_downloads(items)
+    except ApiError as error:
+        if not _outcome_unknown(error):
+            raise
+    wanted = {(item["user"], item["path"]) for item in items}
+    queued = {}
+
+    def all_queued(api):
+        for record in api.downloads(limit=5000)["downloads"]:
+            if record["id"] > newest and record["origin"] == "manual" and (record["user"], record["path"]) in wanted:
+                queued[record["user"], record["path"]] = record
+        return len(queued) == len(wanted)
+
+    _complete, answered = _look_until(get_api, all_queued, timeout, sleep, clock)
+    if not queued:
+        raise StartNotConfirmed(
+            "The server didn't confirm in time, and its download list shows none of these files. You can try again."
+            if answered else
+            "The connection was lost before the server confirmed, so the files may have been queued. Check Downloads "
+            "once the app is connected again, before trying again.")
+    return {"created": list(queued.values()),
+            "errors": [{"path": item["path"], "error": "not in the server's download list"} for item in items
+                       if (item["user"], item["path"]) not in queued]}
+
 
 
 def confirm_cancel(get_api, job_id, timeout=CANCEL_TIMEOUT, on_progress=None, sleep=time.sleep,

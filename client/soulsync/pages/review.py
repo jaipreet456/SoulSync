@@ -7,7 +7,7 @@ Nothing is downloaded until the user confirms with "Download".
 
 from gi.repository import Adw, Gtk, Pango
 
-from .. import applemusic, secretstore
+from .. import applemusic, jobcontrol, secretstore
 from ..applemusic import track_payload  # noqa: F401  (also used by the Playlist Sync page)
 from .. import formatting as fmt
 from ..widgets import Column, DataTable, StatCard, empty_state
@@ -594,17 +594,17 @@ class ReviewView:
             self.page.show_job(job_id)
 
         def failed(error):
-            if getattr(error, "status", None) == 409:
-                dialog = Adw.AlertDialog(heading="Download not started", body=str(error))
-                dialog.add_response("ok", "OK")
-                dialog.present(self.page.window)
-            else:
-                self.page.toast(f"Could not start the download: {error}")
+            unknown = isinstance(error, jobcontrol.StartNotConfirmed)
+            dialog = Adw.AlertDialog(heading="Download not confirmed" if unknown else "Download not started",
+                                     body=str(error))
+            dialog.add_response("ok", "OK")
+            dialog.present(self.page.window)
             self.refresh()
 
         report = (self.plan or {}).get("import")
         accept = bool(report) and not report.get("complete") and self.accept_incomplete.get_active()
-        self.page.call(lambda api: api.job_confirm(job_id, accept_incomplete=accept), done, failed)
+        self.page.call(lambda _api: jobcontrol.confirm_download(self.page.window.current_api, job_id, accept),
+                       done, failed)
 
     def _retrieve_missing(self):
         """Import the playlist again and add what this review is missing (the server skips what it has)."""

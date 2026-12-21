@@ -5,6 +5,7 @@ import time
 from gi.repository import Adw, Gtk, Pango
 
 from .. import formatting as fmt
+from .. import jobcontrol
 from ..widgets import Column, DataTable, empty_state, quality_css
 from .base import Page
 
@@ -399,7 +400,7 @@ class SearchPage(Page):
                 message += f" · {len(errors)} failed: {errors[0]['error']}"
             self.toast(message)
 
-        self.call(lambda api: api.create_downloads(payload), done)
+        self.call(lambda _api: jobcontrol.start_downloads(self.window.current_api, payload), done)
 
     def header_widgets(self):
         button = Gtk.Button(icon_name="folder-download-symbolic", tooltip_text="Open Downloads")

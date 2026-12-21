@@ -13,6 +13,7 @@ that master, piped to the bridge. No SSH handshake per request, no forwarding on
 
 import atexit
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -70,13 +71,13 @@ def _pump_pipe_to_socket(pipe, sock):
 
 
 def _peer_closed(conn):
-    """Has the app closed this (not yet relayed) connection?"""
-    try:
-        return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
-    except BlockingIOError:
-        return False
-    except OSError:
-        return True
+    """Has the app closed this (not yet relayed) connection?
+
+    Reading can't tell: the unread request is still in the socket's buffer, in front of the end of the stream.
+    """
+    poller = select.poll()
+    poller.register(conn, select.POLLRDHUP)
+    return bool(poller.poll(0))
 
 
 class StdioRelay:
@@ -115,7 +116,7 @@ class StdioRelay:
         try:
             while not self._sessions.acquire(timeout=1.0):
                 if self._closed.is_set() or _peer_closed(conn):
-                    conn.close()           # the app gave up waiting, or the tunnel is being replaced
+                    conn.close()           # never sent: the app gave up waiting, or the tunnel is being replaced
                     return
         finally:
             with self._lock:

@@ -214,6 +214,11 @@ class MainWindow(Adw.ApplicationWindow):
     def api(self):
         return self.connection.api
 
+    def current_api(self):
+        """The API client of the current connection, or None while (re)connecting.  Safe in any thread."""
+        connection = self.connection
+        return connection.api if connection.connected else None
+
     def call(self, func, on_done=None, on_error=None, quiet=False):
         """Run func(api) in a thread. Errors become toasts unless handled."""
         api = self.api
@@ -251,10 +256,6 @@ class MainWindow(Adw.ApplicationWindow):
         self._cancelling.add(job_id)
         status = Adw.Toast(title="Cancelling…", timeout=0)
         self.toasts.add_toast(status)
-        connection = self.connection
-
-        def get_api():
-            return connection.api if connection.connected else None
 
         def progress(text):
             GLib.idle_add(lambda: status.set_title(GLib.markup_escape_text(text)) and False)
@@ -271,7 +272,7 @@ class MainWindow(Adw.ApplicationWindow):
             if on_done is not None:
                 on_done(answer)
 
-        run_async(lambda: jobcontrol.confirm_cancel(get_api, job_id, on_progress=progress),
+        run_async(lambda: jobcontrol.confirm_cancel(self.current_api, job_id, on_progress=progress),
                   finish, lambda error: finish(None, error))
 
     @staticmethod
