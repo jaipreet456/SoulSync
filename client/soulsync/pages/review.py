@@ -17,8 +17,9 @@ APPLE_TOKEN_SECRET = "apple-developer-token"
 CEILINGS = [("best", "Best quality"), ("hires", "Up to hi-res"), ("lossless", "Up to CD"),
             ("lossy", "MP3/AAC only")]
 CATEGORY_LABELS = {"available": "In library", "download": "Download", "not_found": "Not found",
-                   "possible": "Possible match", "skipped": "Left out", "pending": "Checking…", "other": ""}
-CATEGORY_CSS = {"available": "st-ok", "download": "st-active", "not_found": "st-bad", "possible": "st-wait",
+                   "not_checked": "Not checked", "possible": "Possible match", "skipped": "Left out", "pending": "Checking…", "other": ""}
+CATEGORY_CSS = {"available": "st-ok", "download": "st-active", "not_found": "st-bad", "not_checked": "st-wait",
+                "possible": "st-wait",
                 "skipped": "st-muted", "pending": "st-muted", "other": "st-muted"}
 STATUS_LABELS = {"analyzing": "Analyzing", "review": "Ready for review", "running": "Downloading",
                  "paused": "Paused", "completed": "Completed", "cancelled": "Cancelled"}
@@ -140,12 +141,12 @@ class ReviewView:
 
         # Summary: compact and capped in height, so the track list always has room
         summary = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=6, min_children_per_line=2,
+        cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=7, min_children_per_line=2,
                             column_spacing=8, row_spacing=8, homogeneous=True)
         self.cards = {}
         for key, label, css in (("total", "Playlist tracks", None), ("available", "Already available", "good"),
                                 ("download", "To download", "accent"), ("not_found", "Not found", "bad"),
-                                ("possible", "Possible match", "warn"), ("skipped", "Left out", None)):
+                                ("not_checked", "Not checked", "warn"), ("possible", "Possible match", "warn"), ("skipped", "Left out", None)):
             card = StatCard(label, css=css)
             self.cards[key] = card
             cards.append(card)
@@ -441,6 +442,9 @@ class ReviewView:
                     "used, best first, if it fails.")
         elif category == "not_found":
             text = track.get("detail") or "No suitable source was found on Soulseek."
+        elif category == "not_checked":
+            text = ("Not checked: Soulseek delivered no search results at all when this song was searched for, so it "
+                    "may well be available.")
         elif category == "skipped":
             text = "Left out: it won't be downloaded."
         else:

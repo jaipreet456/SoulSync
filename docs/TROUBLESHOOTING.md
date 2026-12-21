@@ -18,7 +18,7 @@ The common thread: everything **your client starts** works (logging in, sending 
 
 ### What SoulSync does
 
-When three or more searches in a row receive nothing at all, SoulSync assumes Soulseek isn't delivering results rather than that the songs are unavailable. The songs searched meanwhile are searched again later instead of being marked *not found*, automatic searching pauses (1, 2, 5, then 10 minutes), and the playlist review says: *The last N Soulseek searches returned no results at all…*. As soon as a search receives anything, searching continues normally. Fix the cause below; the analysis then completes on its own.
+When three searches in a row receive nothing at all, SoulSync assumes Soulseek isn't delivering results rather than that the songs are unavailable. Searching pauses (1, 2, 5, then 10 minutes), with one test search after each pause, and the playlist review says: *The last N Soulseek searches returned no results at all…*. As soon as anything arrives, searching continues and the affected songs are searched again. If the test search after the last pause is empty too, the analysis stops and the remaining songs are marked *Not checked*, not *Not found*. Songs that were already found stay ready to download.
 
 ### Diagnosis
 

@@ -19,13 +19,13 @@ STATE_LABELS = {
     "new": "Checking library", "existing": "Already have", "possible": "Possible match", "skipped": "Skipped",
     "missing": "Waiting to search",
     "searching": "Searching", "ready": "Ready", "downloading": "Downloading", "done": "Downloaded",
-    "failed": "Failed", "not_found": "Not found", "cancelled": "Cancelled",
+    "failed": "Failed", "not_found": "Not found", "not_checked": "Not checked", "cancelled": "Cancelled",
 }
 STATE_CSS = {
     "existing": "st-ok", "done": "st-ok", "skipped": "st-muted", "cancelled": "st-muted", "new": "st-muted",
     "possible": "st-wait",
     "missing": "st-wait", "ready": "st-wait", "searching": "st-active", "downloading": "st-active",
-    "failed": "st-bad", "not_found": "st-bad",
+    "failed": "st-bad", "not_found": "st-bad", "not_checked": "st-wait",
 }
 JOB_STATUS = {"running": "Running", "paused": "Paused", "completed": "Completed", "cancelled": "Cancelled",
               "analyzing": "Analyzing", "review": "Waiting for review"}
@@ -433,13 +433,13 @@ class PlaylistPage(Page):
         self.job_message.add_css_class("dim-label")
         head.append(self.job_message)
 
-        stats = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=8, min_children_per_line=3,
+        stats = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=9, min_children_per_line=3,
                             column_spacing=8, row_spacing=8, homogeneous=True)
         self.j_stats = {}
         for key, label, css in (("total", "Total", None), ("existing", "Already have", "good"),
                                 ("possible", "Possible match", "warn"), ("missing", "Missing", "warn"), ("completed", "Downloaded", "good"),
                                 ("active", "In progress", "accent"), ("skipped", "Skipped", None),
-                                ("failed", "Failed", "bad")):
+                                ("failed", "Failed", "bad"), ("not_checked", "Not checked", "warn")):
             card = StatCard(label, css=css)
             self.j_stats[key] = card
             stats.append(card)
@@ -570,7 +570,7 @@ class PlaylistPage(Page):
                 self.jobs_list.insert(row, position)
             counts = job["counts"]
             finished = counts["existing"] + counts.get("possible", 0) + counts["completed"] + counts["failed"] + \
-                counts["skipped"] + counts.get("cancelled", 0)
+                counts["skipped"] + counts["not_checked"] + counts.get("cancelled", 0)
             row.title_label.set_text(job["name"])
             row.sub_label.set_text(f"{JOB_STATUS.get(job['status'], job['status'])} · "
                                    f"{counts['completed']} downloaded · {counts['failed']} failed")
@@ -626,7 +626,7 @@ class PlaylistPage(Page):
         values = {"total": counts["total"], "existing": counts["existing"], "possible": counts.get("possible", 0),
                   "missing": counts["missing"],
                   "completed": counts["completed"], "active": active, "skipped": counts["skipped"],
-                  "failed": counts["failed"]}
+                  "failed": counts["failed"], "not_checked": counts["not_checked"]}
         for key, value in values.items():
             self.j_stats[key].set_value(value)
         to_get = counts["missing"]

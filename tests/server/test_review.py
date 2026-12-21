@@ -73,7 +73,7 @@ def test_analysis_never_downloads_and_review_shows_breakdown_and_space(two):
     job_id = analyse(two)
     body = plan(two, job_id)
     assert body["job"]["status"] == "review"
-    assert body["counts"] == {"total": 4, "available": 1, "download": 1, "not_found": 1, "possible": 1,
+    assert body["counts"] == {"total": 4, "available": 1, "download": 1, "not_found": 1, "not_checked": 0, "possible": 1,
                               "skipped": 0, "pending": 0, "other": 0}
     tracks = by_title(body)
     assert tracks["Supermarket Flowers"]["category"] == "available"

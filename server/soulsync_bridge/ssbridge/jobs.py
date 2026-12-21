@@ -7,7 +7,8 @@ new ──match──▶ existing (already on one of the library drives; skipped
    └────────▶ missing ──search──▶ searching ──rank──▶ ready ──▶ downloading ──▶ done
                  ▲                      │                ▲            │
                  └── next query ◀───────┘ (no results)   └─ next candidate (failed / rejected)
-Terminal: existing, possible, skipped, done, failed, not_found, cancelled
+Terminal: existing, possible, skipped, done, failed, not_found, not_checked, cancelled
+*not_found*: Soulseek works, nobody shares the song.  *not_checked*: Soulseek delivered nothing, so nobody knows.
 A "possible" track is downloaded only if the user chooses "Download anyway".
 
 Pre-download review (jobs created with ``review=True``)
@@ -35,17 +36,14 @@ import time
 from . import audio
 from . import downloads as dl
 from . import textmatch
+from .searchhealth import PAUSE, STOP, SearchHealth
 from .util import guard, log
 
-TERMINAL = {"existing", "possible", "skipped", "done", "failed", "not_found", "cancelled"}
+TERMINAL = {"existing", "possible", "skipped", "done", "failed", "not_found", "not_checked", "cancelled"}
 IN_FLIGHT = {"searching", "ready", "downloading"}
 ANALYZING, REVIEW = "analyzing", "review"
 PRE_DOWNLOAD = {ANALYZING, REVIEW}
 UNANALYZED = {"new", "missing", "searching"}
-# Several searches in a row that receive nothing at all (not even filtered results) mean Soulseek isn't
-# delivering results (see docs/TROUBLESHOOTING.md), not that the songs are unavailable.
-EMPTY_STREAK = 3
-EMPTY_PAUSES_S = (60, 120, 300, 600)
 MATCH_BUDGET_S = 0.05  # library checks per engine tick (Nicotine+'s main thread); the rest wait for the next tick
 TIER_KEEP = 2        # best candidates kept per quality level beyond max_candidates (quality ceiling)
 TRACK_META = ("apple_id", "isrc", "artwork", "track_number", "disc_number", "explicit", "position", "duplicate_of",
@@ -144,10 +142,14 @@ class PlaylistEngine:
         self._get_settings = get_settings
         self._last_auto_search = 0.0
         self.message = None
-        self._empty = []              # (track id, query index) of consecutive searches that received nothing
-        self._empty_pauses = 0
-        self._empty_pause_until = 0.0
-        self._empty_retried = set()   # tracks given a second search after an empty streak (searched last)
+        self.health = SearchHealth()
+        self._probe = None            # token of the search that checks whether an outage is over
+        searches.on_response = self._soulseek_answered
+        # What an interrupted analysis had not decided yet is searched again
+        for job in db.jobs():
+            if job["status"] == ANALYZING:
+                self._search_again([track for track in db.job_tracks(job["id"]) if track["state"] == "not_checked"],
+                                   "Searching again after a restart")
 
     # Job management (any thread; DB is thread-safe) #
 
@@ -284,6 +286,7 @@ class PlaylistEngine:
         if job["status"] != "cancelled":
             self.db.update("jobs", job["id"], {"status": "cancelled"})
             log("Playlist job %s cancelled", job["id"])
+        self._stop_probe()          # another playlist that still waits starts its own
         downloading = len(self.db.job_downloads(job["id"], dl.ACTIVE))
         return {"downloading": downloading, "complete": downloading == 0}
 
@@ -301,7 +304,8 @@ class PlaylistEngine:
             raise KeyError("No such track")
         meta = dict(track.get("meta") or {})
         in_review = job["status"] in PRE_DOWNLOAD
-        if action == "download" and track["state"] in ("possible", "existing", "skipped", "not_found", "failed"):
+        if action == "download" and track["state"] in ("possible", "existing", "skipped", "not_found", "not_checked",
+                                                          "failed"):
             meta["force"] = True
             meta.pop("pick", None)
             meta.pop("review_skipped", None)
@@ -312,7 +316,8 @@ class PlaylistEngine:
                 self.db.update("jobs", job_id, {"status": ANALYZING})   # search for it, then review again
             elif job["status"] in ("completed", "paused"):
                 self.db.update("jobs", job_id, {"status": "running"})
-        elif action == "have" and track["state"] in ("new", "possible", "missing", "not_found", "failed", "ready"):
+        elif action == "have" and track["state"] in ("new", "possible", "missing", "not_found", "not_checked", "failed",
+                                                          "ready"):
             meta["force"] = False
             self.db.update("job_tracks", track_id, {"state": "existing", "meta": meta,
                                                     "detail": "Marked as in library"})
@@ -326,7 +331,8 @@ class PlaylistEngine:
                 raise ValueError("That candidate is above the quality limit chosen for this playlist")
             meta["pick"] = {"user": chosen["user"], "path": chosen["path"]}
             self._update_candidates(track, meta, job)
-        elif action == "skip" and in_review and track["state"] in ("ready", "not_found", "failed", "missing", "new"):
+        elif action == "skip" and in_review and track["state"] in ("ready", "not_found", "not_checked", "failed",
+                                                                      "missing", "new"):
             meta["review_skipped"] = {"state": track["state"] if track["state"] != "new" else "missing"}
             self.db.update("job_tracks", track_id, {"state": "skipped", "meta": meta,
                                                     "detail": "Left out in review"})
@@ -334,8 +340,9 @@ class PlaylistEngine:
             previous = (meta.pop("review_skipped", None) or {}).get("state")
             if previous == "ready" and meta.get("pool"):
                 self._update_candidates(track, meta, job, state="ready")
-            elif previous in ("not_found", "failed"):
-                self.db.update("job_tracks", track_id, {"state": previous, "meta": meta, "detail": "Not found"})
+            elif previous in ("not_found", "not_checked", "failed"):
+                self.db.update("job_tracks", track_id, {
+                    "state": previous, "meta": meta, "detail": "Not checked" if previous == "not_checked" else "Not found"})
             else:
                 # Deselected when the playlist was loaded, or skipped before it was analysed
                 self.db.update("job_tracks", track_id, {"state": "new", "meta": meta, "detail": None,
@@ -444,6 +451,10 @@ class PlaylistEngine:
     def tick(self):
         running = [job for job in self.db.jobs() if job["status"] in ("running", ANALYZING)]
         if not running:
+            self._stop_probe()
+            if self.health.outage:
+                self.health.reset()     # nothing waits for the end of the outage; the next playlist finds out itself
+            self.message = None
             return
 
         if self.library.state not in ("ready", "error"):
@@ -451,7 +462,7 @@ class PlaylistEngine:
                 self.library.scan_async()
             self.message = "Waiting for library index"
             return
-        self.message = self._empty_message()
+        self.message = self.health.message()
 
         settings = self._get_settings()
         # Light rows only (states): loading every track's candidates each second would keep Nicotine+'s main
@@ -459,6 +470,8 @@ class PlaylistEngine:
         all_states = {job["id"]: self.db.job_track_states(job["id"]) for job in running}
         downloading = sum(1 for rows in all_states.values() for row in rows if row["state"] == "downloading")
         searching = sum(1 for rows in all_states.values() for row in rows if row["state"] == "searching")
+        if self._probe is not None and not self._check_probe(settings):
+            searching += 1
 
         match_until = time.monotonic() + MATCH_BUDGET_S
         for job in running:
@@ -486,20 +499,18 @@ class PlaylistEngine:
                         downloading += 1
 
             now = time.time()
+            undecided = [row for row in rows if row["state"] == "not_checked" and row["id"] in self.health.songs]
             if searching == 0 and now - self._last_auto_search >= settings["search_interval_s"] \
-                    and now >= self._empty_pause_until:
-                busy = self._in_flight()
-                # After an empty streak, try other songs first: a result for any of them shows Soulseek works
-                retried = self._empty_retried
-                pending = next((row for row in rows if row["state"] == "missing" and row["id"] not in retried
-                                and _identity(row) not in busy), None) or \
-                    next((row for row in rows if row["state"] == "missing" and row["id"] in retried
-                          and _identity(row) not in busy), None)
-                if pending is not None and guard(self._start_search, "start search")(self.db.get_track(pending["id"])):
+                    and not self.health.paused:
+                if guard(self._search_next, "start search")(rows, undecided):
                     searching += 1
                     self._last_auto_search = now
 
             states = [row["state"] for row in rows]
+            if undecided:
+                if self.health.outage or any(state in UNANALYZED for state in states):
+                    continue            # not finished: whether these songs are missing depends on the next searches
+                self._mark_not_found([self.db.get_track(row["id"]) for row in undecided])
             if job["status"] == ANALYZING:
                 if not any(state in UNANALYZED for state in states):
                     meta = dict(job.get("meta") or {})
@@ -562,6 +573,36 @@ class PlaylistEngine:
                                                        else "Not in library"})
         return result["status"]
 
+    # Searching #
+
+    def _search_next(self, rows, undecided):
+        """Start the next search a job needs.  Returns whether one was started."""
+        busy = self._in_flight()
+        pending = [row for row in rows if row["state"] == "missing" and _identity(row) not in busy]
+        if self.health.outage and (pending or undecided):
+            if self.health.known_good:
+                self._probe = self.searches.start(self.health.known_good, purpose="auto").token
+                self._probe_started = time.time()
+                return True
+            pending = pending or undecided        # no search ever worked: any song has to do as the probe
+        return bool(pending) and self._start_search(self.db.get_track(pending[0]["id"]))
+
+    def _check_probe(self, settings):
+        """Returns True when the probe has ended."""
+        session = self.searches.get(self._probe)
+        if session is not None and not session.responses \
+                and time.time() - self._probe_started < settings["search_wait_s"]:
+            return False
+        self._stop_probe()
+        if session is not None and not session.responses:
+            self._nothing_received()
+        return True
+
+    def _stop_probe(self):
+        if self._probe is not None:
+            self.searches.stop_main_thread(self._probe)
+            self._probe = None
+
     def _start_search(self, track):
         if not (track.get("meta") or {}).get("force"):
             # Another playlist or download may have brought it in meanwhile
@@ -593,8 +634,6 @@ class PlaylistEngine:
 
         pool = self._rank(track, session.results, settings)
         self.searches.stop_main_thread(token)
-        if self._empty_search(track, session):
-            return True
         queries = track_queries(self._wanted(track))
         next_query = (track.get("query_index") or 0) + 1
         job = self.db.get_job(track["job_id"]) or {}
@@ -617,69 +656,77 @@ class PlaylistEngine:
             self.db.update("job_tracks", track["id"], {
                 "state": "missing", "query_index": next_query, "search_token": None,
                 "detail": f"No suitable results ({len(session.results)} total); trying another search"})
-        else:
-            again = " (also on a second search)" if (track.get("meta") or {}).get("empty_retry") else ""
+        elif session.responses:
             self.db.update("job_tracks", track["id"], {
                 "state": "not_found", "search_token": None,
-                "detail": f"No suitable results ({len(session.results)} total){again}"})
+                "detail": f"No suitable results ({len(session.results)} total)"})
+        else:
+            # Decided by the next searches: see _soulseek_answered() and _nothing_received()
+            self.db.update("job_tracks", track["id"], {
+                "state": "not_checked", "search_token": None, "detail": "No results at all so far"})
+        if not session.responses:
+            self._nothing_received(track["id"])
         return True
 
-    def _empty_search(self, track, session):
-        """Track runs of searches that received nothing at all.
+    def _soulseek_answered(self, query):
+        """Any response from Soulseek (called for each one): the songs searched just before can be decided."""
+        songs, outage = self.health.answered(query)
+        if not songs and not outage:
+            return
+        tracks = [track for track in self._tracks_in(songs, ("running", ANALYZING)) if track["state"] == "not_checked"]
+        if outage:
+            # Their searches said nothing.  One more each: a song nobody shares must not start this over for ever.
+            again = [track for track in tracks if not (track.get("meta") or {}).get("searched_again")]
+            self._search_again(again, "Searching again: Soulseek delivered no results before", searched_again=True)
+            tracks = [track for track in tracks if track not in again]
+            log("Soulseek search results are arriving again; searching resumed", to_nicotine=True)
+            self.message = None
+        self._mark_not_found(tracks)
 
-        Returns True when this search's track was put back to be searched again
-        (a long empty run means Soulseek isn't delivering results).  Each track
-        gets that second chance once, so an analysis always finishes.
-        """
-        received = len(session.results) + sum(session.dropped.values())
-        if received:
-            if self._empty_pauses:
-                log("Soulseek search results are arriving again; searching resumed", to_nicotine=True)
-                self.message = None
-            self._empty, self._empty_pauses, self._empty_pause_until = [], 0, 0.0
-            return False
-        self._empty.append((track["id"], track.get("query_index") or 0))
-        if len(self._empty) < EMPTY_STREAK:
-            return False
+    def _nothing_received(self, track_id=None):
+        """A search ended without any response at all, not even a filtered one."""
+        verdict = self.health.nothing(track_id)
+        if verdict is None:
+            return
+        # Nothing of this run says anything about the songs, also not about those of a finished analysis
+        for track in self._tracks_in(self.health.songs, ("running", ANALYZING, REVIEW)):
+            if track["state"] in ("missing", "not_found", "not_checked"):
+                self._not_checked(track)
+        if verdict == PAUSE:
+            log("%s", self.health.message(), to_nicotine=True)
+        elif verdict == STOP:
+            stopped = 0
+            for job in self.db.jobs():
+                if job["status"] in ("running", ANALYZING):
+                    for row in self.db.job_track_states(job["id"]):
+                        if row["state"] == "missing":
+                            self._not_checked(row)
+                            stopped += 1
+            log("Soulseek still delivers no search results after %d searches and the last pause; searching stopped. "
+                "%d more song(s) were not checked", self.health.empty, stopped, to_nicotine=True)
+            self.health.reset()
+        self.message = self.health.message()
 
-        again = []
-        for track_id, query_index in self._empty:
-            row = self.db.get_track(track_id)
-            if row is None or track_id in self._empty_retried or (row.get("meta") or {}).get("empty_retry"):
-                continue
-            if row["state"] not in ("searching", "missing", "not_found"):
-                continue           # the user decided meanwhile
-            job = self.db.get_job(row["job_id"]) or {}
-            if job.get("status") not in ("running", ANALYZING):
-                continue           # cancelled, paused or finished jobs are never changed
-            meta = dict(row.get("meta") or {})
-            meta["empty_retry"] = time.time()
-            self.db.update("job_tracks", track_id, {
-                "state": "missing", "query_index": query_index, "search_token": None, "meta": meta,
-                "detail": "Soulseek returned no results at all for several searches in a row; searching again "
-                          "later"})
-            self._empty_retried.add(track_id)
-            again.append(track_id)
-        if again:
-            pause = EMPTY_PAUSES_S[min(self._empty_pauses, len(EMPTY_PAUSES_S) - 1)]
-            self._empty_pauses += 1
-            self._empty_pause_until = time.time() + pause
-            log("The last %d searches received no results at all; Soulseek may not be delivering search results. "
-                "Searching paused for %d s; %d song(s) will be searched again", len(self._empty), pause,
-                len(again), to_nicotine=True)
-        self.message = self._empty_message()
-        return track["id"] in again
+    def _tracks_in(self, track_ids, job_states):
+        tracks = [track for track in map(self.db.get_track, track_ids) if track is not None]
+        jobs = {job_id: self.db.get_job(job_id) or {} for job_id in {track["job_id"] for track in tracks}}
+        return [track for track in tracks if jobs[track["job_id"]].get("status") in job_states]
 
-    def _empty_message(self):
-        if len(self._empty) < EMPTY_STREAK or not self._empty_pauses:
-            return None
-        text = (f"The last {len(self._empty)} Soulseek searches returned no results at all, so Soulseek may not "
-                "be delivering search results right now. Songs searched meanwhile get a second search instead "
-                "of being marked as not found.")
-        wait = self._empty_pause_until - time.time()
-        if wait > 0:
-            return f"{text} Searching paused; next try in about {max(1, round(wait / 60))} min."
-        return f"{text} Checking whether results arrive again…"
+    def _not_checked(self, track):
+        self.db.update("job_tracks", track["id"], {"state": "not_checked", "query_index": 0, "search_token": None,
+                                                   "detail": "Not checked: Soulseek delivered no search results"})
+
+    def _mark_not_found(self, tracks):
+        for track in tracks:
+            self.db.update("job_tracks", track["id"], {
+                "state": "not_found", "detail": "No results" + (
+                    " (also on a second search)" if (track.get("meta") or {}).get("searched_again") else "")})
+
+    def _search_again(self, tracks, detail, searched_again=False):
+        for track in tracks:
+            meta = dict(track.get("meta") or {}, searched_again=searched_again)
+            self.db.update("job_tracks", track["id"], {"state": "missing", "query_index": 0, "meta": meta,
+                                                       "detail": detail})
 
     def _rank(self, track, results, settings):
         wanted = self._wanted(track)
@@ -824,7 +871,7 @@ class PlaylistEngine:
         settings = self._get_settings()
         ceiling = (job.get("meta") or {}).get("ceiling") or "best"
         tracks = self.db.job_tracks(job_id)
-        counts = {"total": len(tracks), "available": 0, "download": 0, "not_found": 0, "possible": 0,
+        counts = {"total": len(tracks), "available": 0, "download": 0, "not_found": 0, "not_checked": 0, "possible": 0,
                   "skipped": 0, "pending": 0, "other": 0}
         size = {"exact": 0, "estimated": 0, "total": 0, "max_total": 0, "exact_tracks": 0, "estimated_tracks": 0,
                 "unknown_tracks": 0}
@@ -843,6 +890,8 @@ class PlaylistEngine:
                 category = "download"
             elif state in ("not_found", "failed") or state == "ready":
                 category = "not_found"
+            elif state == "not_checked":
+                category = "not_checked"
             elif state == "skipped":
                 category = "skipped"
             elif state in UNANALYZED:
@@ -906,7 +955,7 @@ class PlaylistEngine:
     @staticmethod
     def summarize(tracks):
         counts = {"total": len(tracks), "existing": 0, "possible": 0, "skipped": 0, "missing": 0, "searching": 0,
-                  "downloading": 0, "completed": 0, "failed": 0, "pending": 0, "cancelled": 0}
+                  "downloading": 0, "completed": 0, "failed": 0, "pending": 0, "cancelled": 0, "not_checked": 0}
         for track in tracks:
             state = track["state"]
             if state == "existing":
@@ -919,8 +968,8 @@ class PlaylistEngine:
                 counts["completed"] += 1
             elif state in ("failed", "not_found"):
                 counts["failed"] += 1
-            elif state == "cancelled":
-                counts["cancelled"] += 1
+            elif state in ("cancelled", "not_checked"):
+                counts[state] += 1
             elif state == "searching":
                 counts["searching"] += 1
             elif state == "downloading":

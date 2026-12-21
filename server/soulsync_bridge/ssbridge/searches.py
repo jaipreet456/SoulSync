@@ -24,6 +24,7 @@ class SearchSession:
         self.users = set()
         self.dropped = {"video": 0, "non_audio": 0, "filtered": 0}
         self.stopped = False
+        self.responses = 0          # everything that arrived, also what is filtered out below
 
     def summary(self):
         return {
@@ -47,6 +48,7 @@ class SearchManager:
         self._get_settings = get_settings
         self._lock = threading.Lock()
         self.sessions = {}
+        self.on_response = lambda _query: None      # told about every response from Soulseek (main thread)
 
     # Starting / stopping #
 
@@ -98,8 +100,10 @@ class SearchManager:
     def on_result(self, msg):
         with self._lock:
             session = self.sessions.get(msg.token)
+        self.on_response(session.query if session is not None else None)
         if session is None:
             return
+        session.responses += 1
 
         username = msg.username
         if self.adapter.is_user_ignored(username, getattr(msg, "addr", None)):

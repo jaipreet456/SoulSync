@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 
 # The bridge API this app was written for (server: ssbridge.api.API_VERSION)
-API_VERSION = 4
+API_VERSION = 5
 
 
 # Bridge actions run on Nicotine+'s main thread and give up after 30 s there; the app waits a little longer, so

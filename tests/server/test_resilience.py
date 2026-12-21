@@ -1,4 +1,4 @@
-"""Cancellation, Nicotine+ responsiveness and empty-search protection, at realistic size.
+"""Cancellation and Nicotine+ responsiveness, at realistic size (outages: test_search_outage.py).
 
 The library is tests/server/realistic.py's (about 1,500 tracks on an SSD and an
 HDD); playlists have 300 or 1,455 tracks.  Requests from the app go through
@@ -380,94 +380,6 @@ def test_concurrent_library_checks_both_succeed(big):
     assert results[0][1] == results[1][1] == results[2][1]
 
 
-# Searches that receive nothing at all #
-
-def empty_round(env):
-    """Finish the current search with no results at all."""
-    run_engine(env, 1)
-
-
-def test_a_run_of_empty_searches_pauses_instead_of_marking_songs_not_found(big):
-    job_id = create(big, NEW_SONGS)
-    engine = big.service.engine
-    big.service.tick()
-    for _ in range(3):
-        empty_round(big)                          # three searches, nothing at all received
-    tracks = big.service.db.job_tracks(job_id)
-    retried = [track for track in tracks if (track.get("meta") or {}).get("empty_retry")]
-    assert len(retried) == 3
-    assert all(track["state"] == "missing" for track in retried)
-    assert not [track for track in tracks if track["state"] == "not_found"]
-    assert "may not be delivering search results" in engine.message
-    assert "Searching paused" in engine.message
-    sent = len(big.core.sent)
-    for _ in range(5):                            # paused: no new search
-        big.service.engine._last_auto_search = 0
-        big.service.tick()
-    assert len(big.core.sent) == sent
-    plan = big.api.call("GET", f"/api/jobs/{job_id}/review")[1]
-    assert "may not be delivering" in (plan["progress"]["message"] or "")
-
-    engine._empty_pause_until = 0                 # the pause is over
-    big.service.tick()
-    probe = searching_tracks(big)[0]
-    assert probe["id"] not in {track["id"] for track in retried}, "another song is tried first"
-    answer(big, probe)
-    run_engine(big, 1)
-    assert engine.message is None and engine._empty == []
-    for _ in range(40):                           # the rest, including the retried songs, are searched again
-        for track in searching_tracks(big):
-            answer(big, track)
-        run_engine(big, 1)
-        if big.service.db.get_job(job_id)["status"] == "review":
-            break
-    assert big.service.db.get_job(job_id)["status"] == "review"
-    assert states(big, job_id) == {"ready": len(NEW_SONGS)}
-
-
-def test_songs_nobody_shares_are_still_found_missing_eventually(big):
-    job_id = create(big, NEW_SONGS[:4])
-    engine = big.service.engine
-    big.service.tick()
-    for _ in range(30):
-        engine._empty_pause_until = 0
-        empty_round(big)
-        if big.service.db.get_job(job_id)["status"] == "review":
-            break
-    assert big.service.db.get_job(job_id)["status"] == "review", "the analysis always finishes"
-    tracks = big.service.db.job_tracks(job_id)
-    assert [track["state"] for track in tracks] == ["not_found"] * 4
-    assert all("also on a second search" in track["detail"] for track in tracks if (track.get("meta") or {}).get(
-        "empty_retry"))
-
-
-def test_results_that_are_all_filtered_out_are_not_an_empty_search(big):
-    job_id = create(big, NEW_SONGS[:4])
-    big.service.tick()
-    for _ in range(6):
-        for track in searching_tracks(big):         # only a video: received, but dropped
-            big.events.emit("file-search-response", search_response(track["search_token"], "v", [
-                (f"Music\\x\\{track['title']}.mp4", 90 * MB, {1: 200})]))
-        run_engine(big, 1)
-    assert big.service.engine._empty == []
-    assert states(big, job_id) == {"not_found": 4}
-
-
-def test_an_empty_run_never_changes_a_cancelled_job(big):
-    first = create(big, NEW_SONGS[:2])
-    big.service.tick()
-    for _ in range(2):
-        empty_round(big)
-    assert states(big, first) == {"not_found": 2}
-    big.api.call("POST", f"/api/jobs/{first}/action", {"action": "cancel"})
-    second = create(big, NEW_SONGS[2:5])
-    for _ in range(3):
-        empty_round(big)
-    assert states(big, first) == {"not_found": 2}, "the cancelled job keeps its results"
-    assert all((track.get("meta") or {}).get("empty_retry") for track in big.service.db.job_tracks(second)[:1])
-
-
 def test_engine_constants_are_sane():
-    """Guards against accidentally loosening the empty-search and main-thread limits."""
-    assert jobs_module.EMPTY_STREAK >= 3
+    """Guards against accidentally loosening the main-thread limit."""
     assert jobs_module.MATCH_BUDGET_S <= 0.1

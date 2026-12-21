@@ -16,7 +16,7 @@ from .util import log, log_exception
 
 MAX_BODY = 8 * 1024 * 1024
 SLOW_REQUEST_S = 5.0          # requests taking longer are logged (one line)
-API_VERSION = 4
+API_VERSION = 5
 
 
 class ApiError(Exception):
