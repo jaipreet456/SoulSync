@@ -17,10 +17,12 @@ APPLE_TOKEN_SECRET = "apple-developer-token"
 CEILINGS = [("best", "Best quality"), ("hires", "Up to hi-res"), ("lossless", "Up to CD"),
             ("lossy", "MP3/AAC only")]
 CATEGORY_LABELS = {"available": "In library", "download": "Download", "not_found": "Not found",
-                   "not_checked": "Not checked", "possible": "Possible match", "skipped": "Left out", "pending": "Checking…", "other": ""}
+                   "not_checked": "Not checked", "possible": "Possible match", "skipped": "Left out", "pending": "Checking…",
+                   "downloading": "Downloading", "downloaded": "Downloaded", "other": ""}
 CATEGORY_CSS = {"available": "st-ok", "download": "st-active", "not_found": "st-bad", "not_checked": "st-wait",
                 "possible": "st-wait",
-                "skipped": "st-muted", "pending": "st-muted", "other": "st-muted"}
+                "skipped": "st-muted", "pending": "st-muted", "downloading": "st-active",
+                "downloaded": "st-ok", "other": "st-muted"}
 STATUS_LABELS = {"analyzing": "Analyzing", "review": "Ready for review", "running": "Downloading",
                  "paused": "Paused", "completed": "Completed", "cancelled": "Cancelled"}
 
@@ -139,14 +141,26 @@ class ReviewView:
         self.import_box.append(self.accept_incomplete)
         head.append(self.import_box)
 
+        # Songs Soulseek gave no answer for: not "not found", and never downloaded without another look here
+        self.unchecked_box = Gtk.Box(spacing=8, visible=False)
+        self.unchecked_label = Gtk.Label(xalign=0, wrap=True, width_chars=20, hexpand=True)
+        self.unchecked_label.add_css_class("warning")
+        check_button = Gtk.Button(label="Check remaining songs", valign=Gtk.Align.CENTER)
+        check_button.set_tooltip_text("Searches only for the songs that were not checked. Found songs and your "
+                                      "choices stay as they are, and nothing is downloaded until you confirm.")
+        check_button.connect("clicked", lambda *_: self._check_remaining())
+        self.unchecked_box.append(self.unchecked_label)
+        self.unchecked_box.append(check_button)
+        head.append(self.unchecked_box)
+
         # Summary: compact and capped in height, so the track list always has room
         summary = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=7, min_children_per_line=2,
+        cards = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=8, min_children_per_line=2,
                             column_spacing=8, row_spacing=8, homogeneous=True)
         self.cards = {}
         for key, label, css in (("total", "Playlist tracks", None), ("available", "Already available", "good"),
                                 ("download", "To download", "accent"), ("not_found", "Not found", "bad"),
-                                ("not_checked", "Not checked", "warn"), ("possible", "Possible match", "warn"), ("skipped", "Left out", None)):
+                                ("not_checked", "Not checked", "warn"), ("possible", "Possible match", "warn"), ("skipped", "Left out", None), ("downloaded", "Downloaded", "good")):
             card = StatCard(label, css=css)
             self.cards[key] = card
             cards.append(card)
@@ -319,6 +333,13 @@ class ReviewView:
 
         for key, card in self.cards.items():
             card.set_value(counts.get(key, 0))
+        self.unchecked_box.set_visible(status == "review" and counts["not_checked"] > 0)
+        if counts["not_checked"]:
+            self.unchecked_label.set_text(
+                f"{counts['not_checked']} song{'s were' if counts['not_checked'] != 1 else ' was'} not checked, because "
+                "Soulseek stopped delivering search results. "
+                + ("You can download the songs that were found now and check the rest later."
+                   if counts["download"] else "Check them again when Soulseek works (see Troubleshooting)."))
 
         report = plan.get("import")
         import_incomplete = bool(report) and not report.get("complete")
@@ -543,6 +564,10 @@ class ReviewView:
         job_id = self.job_id
         self.page.call(lambda api: api.job_action(job_id, "retry_failed"), self._after_change)
 
+    def _check_remaining(self):
+        job_id = self.job_id
+        self.page.call(lambda api: api.job_action(job_id, "check_remaining"), self._after_change)
+
     def _cancel(self):
         job_id = self.job_id
         dialog = Adw.AlertDialog(
@@ -575,6 +600,10 @@ class ReviewView:
                          f"will not be downloaded: {shown}.")
         if counts["not_found"]:
             lines.append(f"{counts['not_found']} track{'s were' if counts['not_found'] != 1 else ' was'} not found.")
+        if counts["not_checked"]:
+            lines.append(f"{counts['not_checked']} track{'s were' if counts['not_checked'] != 1 else ' was'} not "
+                         "checked, because Soulseek delivered no search results. They are not downloaded; you can check "
+                         "them later.")
         report = plan.get("import")
         if report and not report.get("complete"):
             lines.insert(0, f"The playlist is incomplete — {report.get('message')}. Only the imported tracks "

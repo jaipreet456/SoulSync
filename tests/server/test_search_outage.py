@@ -270,3 +270,71 @@ def test_songs_with_two_searches_start_over_after_an_outage(env):
     assert {t["query_index"] for t in env.service.db.job_tracks(job) if t["state"] == "not_checked"} == {0}
     finish(env, job, respond=lambda track: answer(env, track))
     assert states(env, job) == {"ready": 4}
+
+
+# Checking the remaining songs before the confirmation #
+
+def review_after_outage(env, found=2):
+    """A review with *found* songs ready (one with a source the user chose) and the rest not checked."""
+    job = create(env, NEW_SONGS)
+    env.service.tick()
+    for _ in range(found):
+        answer(env, searching_tracks(env)[0])
+        run_engine(env, 1)
+    finish(env, job)
+    first = env.service.db.job_tracks(job)[0]
+    assert env.api.call("POST", f"/api/jobs/{job}/tracks/{first['id']}/action",
+                        {"action": "choose", "candidate": 2})[0] == 200
+    return job
+
+
+def act(env, job, action):
+    return env.api.call("POST", f"/api/jobs/{job}/action", {"action": action})
+
+
+def test_checking_the_remaining_songs_keeps_everything_else(env):
+    job = review_after_outage(env)
+    left_out = env.service.db.job_tracks(job)[1]
+    env.api.call("POST", f"/api/jobs/{job}/tracks/{left_out['id']}/action", {"action": "skip"})
+    before = env.service.db.job_tracks(job)[:2]
+    searches = len(env.core.sent)
+    status, body = act(env, job, "check_remaining")
+    assert status == 200 and body["status"] == "analyzing"
+    finish(env, job, respond=lambda track: answer(env, track))
+    assert env.service.db.job_tracks(job)[:2] == before, "same match, sources, choice and decision"
+    assert before[0]["meta"]["pick"]["user"] == "user2" == before[0]["candidates"][0]["user"]
+    assert states(env, job) == {"ready": len(NEW_SONGS) - 1, "skipped": 1}
+    assert len(env.core.sent) - searches == len(NEW_SONGS) - 2, "one search for each remaining song"
+    assert len(env.service.db.jobs()) == 1 and env.service.db.downloads() == []
+
+
+def test_a_second_outage_while_checking_the_remaining_songs(env):
+    job = review_after_outage(env)
+    found = env.service.db.job_tracks(job)[:2]
+    act(env, job, "check_remaining")
+    searches = len(env.core.sent)
+    finish(env, job)
+    assert len(env.core.sent) - searches == searchhealth.LIMIT + len(PAUSES_S), "the full allowance again"
+    assert states(env, job) == {"ready": 2, "not_checked": len(NEW_SONGS) - 2}
+    assert env.service.db.job_tracks(job)[:2] == found
+    act(env, job, "check_remaining")
+    finish(env, job, respond=lambda track: answer(env, track))
+    assert states(env, job) == {"ready": len(NEW_SONGS)}
+
+
+def test_search_again_and_checking_the_remaining_songs_are_separate(env):
+    job = review_after_outage(env)
+    missing = env.service.db.job_tracks(job)[2]
+    env.service.db.update("job_tracks", missing["id"], {"state": "not_found"})
+    act(env, job, "retry_failed")
+    assert states(env, job) == {"ready": 2, "missing": 1, "not_checked": len(NEW_SONGS) - 3}
+
+
+def test_found_songs_can_be_downloaded_without_the_rest(env):
+    job = review_after_outage(env)
+    status, body = env.api.call("POST", f"/api/jobs/{job}/confirm", {})
+    assert status == 200 and body["counts"]["download"] == 2 and body["counts"]["not_checked"] == len(NEW_SONGS) - 2
+    run_engine(env, 5)
+    tracks = env.service.db.job_tracks(job)
+    assert {track["state"] for track in tracks[:2]} <= {"ready", "downloading"}
+    assert {track["state"] for track in tracks[2:]} == {"not_checked"}

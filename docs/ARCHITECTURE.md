@@ -162,6 +162,7 @@ Track states: `pending → existing (already in the library) | possible (user de
   - A song whose search got nothing is `not_checked` until the next searches decide: `not_found` once anything arrives, or if the analysis ends with fewer than 3 empty searches in a row.
   - 3 in a row are an outage: every song of the run becomes `not_checked` (also in a playlist already waiting for review) and searching pauses for 1, 2, 5, then 10 minutes. After each pause one search probes the connection: a query that got a response before, if there is one, otherwise the next song.
   - If results arrive again, the songs of the run are searched once more. If the probe after the last pause is empty too, all songs still to be searched become `not_checked` and the analysis finishes. Found songs and library matches are never changed.
+  - *Check remaining songs* (job action `check_remaining`) searches only for the `not_checked` songs of a review, each from its first query. It is separate from *Search again* (`retry_failed`), which is for `not_found` and `failed` songs.
   - The count is not stored. After a restart, an unfinished analysis searches its undecided songs again. Cancelled playlists are never changed.
 - **Engine tick** (every second, on Nicotine+'s main thread): reads only track states (`db.job_track_states`, no candidate lists), loads full rows for the few tracks it works on, and checks new tracks against the library for at most 50 ms per tick.
 - Job state is in SQLite, so after a Nicotine+ restart the job continues where it stopped.

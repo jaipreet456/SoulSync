@@ -249,6 +249,12 @@ class PlaylistEngine:
             self.db.update("jobs", job_id, {"status": "running"})
         elif action == "cancel":
             return self._cancel(job)
+        elif action == "check_remaining" and job["status"] == REVIEW:
+            # Only the songs Soulseek gave no answer for, each with a fresh start; everything else in the review
+            # (found songs, chosen sources, decisions) stays as it is
+            self._search_again([track for track in self.db.job_tracks(job_id) if track["state"] == "not_checked"],
+                               "Checking again")
+            self.db.update("jobs", job_id, {"status": ANALYZING})
         elif action == "retry_failed":
             for track in self.db.job_tracks(job_id):
                 if track["state"] in ("failed", "not_found", "cancelled"):
@@ -872,7 +878,7 @@ class PlaylistEngine:
         ceiling = (job.get("meta") or {}).get("ceiling") or "best"
         tracks = self.db.job_tracks(job_id)
         counts = {"total": len(tracks), "available": 0, "download": 0, "not_found": 0, "not_checked": 0, "possible": 0,
-                  "skipped": 0, "pending": 0, "other": 0}
+                  "skipped": 0, "pending": 0, "downloading": 0, "downloaded": 0, "other": 0}
         size = {"exact": 0, "estimated": 0, "total": 0, "max_total": 0, "exact_tracks": 0, "estimated_tracks": 0,
                 "unknown_tracks": 0}
         per_track_max = []
@@ -898,8 +904,8 @@ class PlaylistEngine:
                 category = "pending"
                 if state == "searching":
                     searching = track.get("detail")
-            else:
-                category = "other"           # after confirmation: downloading, done, cancelled
+            else:                            # after the confirmation
+                category = {"downloading": "downloading", "done": "downloaded"}.get(state, "other")
             counts[category] += 1
 
             if category == "download":
