@@ -122,6 +122,30 @@ def test_a_busy_tunnel_is_not_treated_as_broken(conn):
     assert checked(conn) and len(conn.masters) == 1
 
 
+@pytest.mark.parametrize("leaves", ["it gave up", "a session became free"])
+def test_a_busy_check_does_not_depend_on_when_its_ping_leaves_the_queue(conn, monkeypatch, leaves):
+    """The race behind a rare failure of the test above: the ping left the queue just before the queue was read."""
+    monkeypatch.setattr(connection, "HEALTH_TIMEOUT", 0.2)
+    relay, real, failed = conn._relay, BridgeApi.ping, []  # pylint: disable=protected-access
+
+    def ping(self, timeout=5):
+        try:
+            return real(self, timeout=timeout)
+        except ApiError:
+            failed.append(1)
+            if leaves == "a session became free" and len(failed) == connection.HEALTH_ATTEMPTS:
+                next(iter(relay._procs)).kill()  # pylint: disable=protected-access
+            assert wait_until(lambda: relay.waiting == 0, 5)
+            raise
+    for _ in range(4):
+        slow(conn, 20)
+    assert wait_until(lambda: relay.active_sessions == 4)
+    monkeypatch.setattr(BridgeApi, "ping", ping)
+    conn.request_failed(conn.api, TIMEOUT)
+    assert checked(conn) and len(failed) == connection.HEALTH_ATTEMPTS
+    assert len(conn.masters) == 1 and conn.connected
+
+
 def test_a_dead_tunnel_is_rebuilt_once_for_many_failures(conn):
     api = conn.api
     conn._relay.close()  # pylint: disable=protected-access

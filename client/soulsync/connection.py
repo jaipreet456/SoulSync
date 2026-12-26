@@ -97,6 +97,7 @@ class StdioRelay:
         # More concurrent requests than this wait for a free session instead of being refused by sshd
         self._sessions = threading.BoundedSemaphore(max_sessions)
         self.waiting = 0                       # requests waiting for a free session
+        self.never_sent = 0                    # requests that ended without getting one (only ever goes up)
         threading.Thread(target=self._accept_loop, name="SoulSyncRelay", daemon=True).start()
 
     @property
@@ -115,16 +116,19 @@ class StdioRelay:
     def _handle(self, conn):
         with self._lock:
             self.waiting += 1
+        send = False
         try:
             while not self._sessions.acquire(timeout=1.0):
                 if self._closed.is_set() or _peer_closed(conn):
                     conn.close()           # never sent: the app gave up waiting, or the tunnel is being replaced
                     return
+            send = not (self._closed.is_set() or _peer_closed(conn))
         finally:
-            with self._lock:
+            with self._lock:               # together: a request that was not sent is always in one of the two counts
                 self.waiting -= 1
+                self.never_sent += not send
         try:
-            if self._closed.is_set() or _peer_closed(conn):
+            if not send:
                 conn.close()
                 return
             self._relay(conn)
@@ -437,14 +441,19 @@ class Connection:
         A ping that fails while every SSH session is in use (requests are
         queued) means "busy", not "broken".  A dead network still ends the SSH
         master through its keepalives (about 45 s).
+
+        The failed ping itself may still be queued or may just have left the
+        queue, depending on which thread runs first, so both are counted.
         """
+        relay = self._relay
         ping = BridgeApi(self.api.base_url, None).ping
         for attempt in range(HEALTH_ATTEMPTS):
             if attempt:
                 self._pause(1.0)
+            never_sent = relay.never_sent if relay is not None else 0
             try:
                 self._ask(ping, HEALTH_TIMEOUT)
                 return True
             except ApiError:
                 pass
-        return self._relay is not None and self._relay.waiting > 0
+        return relay is not None and (relay.waiting > 0 or relay.never_sent > never_sent)
