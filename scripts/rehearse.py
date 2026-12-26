@@ -4,14 +4,14 @@
 Starts the real bridge with a simulated Soulseek network (dev_bridge.py) in a
 new temporary folder and on a port of its own, and drives it through its API:
 outage, checking the remaining songs, approved sources, fallbacks, follow-up
-reviews, cancel, the free-space reserve and a manual download.
+reviews, cancelling one song and a playlist, the free-space reserve and a manual download.
 
     python3 scripts/rehearse.py [--dir PARENT_FOLDER] [--port 47899]
 
 It never connects to Soulseek and doesn't use the installed bridge, its
 settings, its port or a music folder.  Run it as your own user, not as the one
 Nicotine+ runs as.  Needs pynicotine and ffmpeg.  The temporary folder is
-removed at the end.  Takes about a minute; exits with 1 if a check fails.
+removed at the end.  Takes about two minutes; exits with 1 if a check fails.
 """
 
 import argparse
@@ -118,14 +118,7 @@ class Rehearsal:
         if fills_up:
             check("a download that breaks the reserve is refused", refused and not self.downloads(job))
         self.api.job_confirm(job)
-        first = wait(lambda: self.downloads(job), "the first download")[0]
-        track = next(t for t in self.api.job(job)["tracks"] if t["id"] == first["track_id"])
-        listed = [user for user, _path in track["meta"]["approved"]]
-        self.api.download_action("cancel", [first["id"]])
-        if len(listed) > 1:
-            following = wait(lambda: [r for r in self.downloads(job) if r["track_id"] == track["id"]
-                                      and r["id"] != first["id"]], "the fallback")
-            check("the next listed source is used", following[0]["user"] == listed[1])
+        wait(lambda: self.downloads(job), "the first download")
         follow_up = self.api.job_action(job, "check_remaining")["follow_up"]
         self.toggle_outage()
         plan = self.analysed(follow_up)
@@ -135,6 +128,46 @@ class Rehearsal:
         self.api.job_confirm(follow_up)
         wait(lambda: self.downloads(follow_up), "a download of the follow-up review")
         check("every download is from an approved source", self.only_approved(job) and self.only_approved(follow_up))
+
+    def attempts(self, job_id, track_id):
+        return sorted((r for r in self.downloads(job_id) if r["track_id"] == track_id), key=lambda r: r["id"])
+
+    def confirmed(self, prefix, count):
+        """A confirmed playlist, and its songs that have at least one approved fallback."""
+        job = self.api.create_job(prefix, None, songs(prefix, count))["id"]
+        self.analysed(job)
+        self.api.job_confirm(job)
+        tracks = [t for t in self.api.job(job)["tracks"] if len(t["meta"].get("approved") or []) > 1]
+        if not tracks:
+            raise RuntimeError(f"No song of {prefix} has a fallback")
+        return job, tracks
+
+    def fallback(self):
+        print("The chosen source fails")
+        job, tracks = self.confirmed("Broken", 3)
+        for track in tracks:
+            tried = wait(lambda t=track: len(self.attempts(job, t["id"])) > 1 and self.attempts(job, t["id"]), "the fallback")
+            sources = [[r["user"], r["path"]] for r in tried[:2]]
+            check("the approved fallback is used after the chosen source failed",
+                  sources == track["meta"]["approved"][:2] and tried[0]["status"] == "failed", str(sources))
+        check("every download is from an approved source", self.only_approved(job))
+        self.api.job_action(job, "cancel")
+
+    def cancel_one_song(self):
+        print("Cancel one song that has an approved fallback")
+        job, tracks = self.confirmed("Single", 3)
+        track = tracks[0]
+        first = wait(lambda: self.attempts(job, track["id"]), "its download")[0]
+        cancelled = self.api.download_action("cancel", [first["id"]])["results"]
+        check("the bridge confirms the cancel", cancelled[str(first["id"])] is True, str(cancelled))
+        time.sleep(8)
+        now = next(t for t in self.api.job(job)["tracks"] if t["id"] == track["id"])
+        check("no other source is tried", len(self.attempts(job, track["id"])) == 1 and now["state"] == "cancelled",
+              now["state"])
+        self.api.job_action(job, "cancel")
+        wait(lambda: self.api.job_action(job, "cancel")["cancel"]["complete"], "the end of all transfers")
+        check("no transfer of the playlist is active after cancelling it", not [
+            r for r in self.downloads(job) if r["status"] not in ("completed", "rejected", "failed", "cancelled")])
 
     def cancel(self):
         print("Cancel")
@@ -179,6 +212,8 @@ def main():
             rehearsal = Rehearsal(api, process)
             rehearsal.manual_download()
             rehearsal.approved_sources(rehearsal.outage())
+            rehearsal.fallback()
+            rehearsal.cancel_one_song()
             rehearsal.cancel()
             print(f"Peak memory of the simulated bridge: {memory_mb(process.pid):.0f} MB")
         except (RuntimeError, ApiError, StopIteration, KeyError) as error:

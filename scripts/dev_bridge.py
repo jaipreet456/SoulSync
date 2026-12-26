@@ -115,6 +115,7 @@ class Simulator:
         self.seen = 0
         self.started = {}
         self.outage = False
+        self.unreachable = {}       # title -> its first source, for songs named "Broken ..."
 
     def tick(self):
         now = time.time()
@@ -135,6 +136,10 @@ class Simulator:
         for transfer in list(self.core.downloads.transfers.values()):
             key = transfer.username + transfer.virtual_path
             if transfer.status == TransferStatus.QUEUED:
+                title = transfer.virtual_path.rsplit(" - ", 1)[-1].split(" (")[0].rsplit(".", 1)[0]
+                if "Broken" in title and self.unreachable.setdefault(title, key) == key:
+                    transfer.status = TransferStatus.CONNECTION_TIMEOUT     # the chosen source fails
+                    continue
                 if transfer.username in ("slowqueue",):
                     continue  # never starts: exercises queue timeouts
                 start = self.started.setdefault(key, now)
@@ -249,7 +254,7 @@ def main():
                              "search_interval_s": 3.0, "queue_timeout_min": 1.0, "stall_timeout_min": 1.0},
                             from_api=False)
     if args.fast:
-        service.settings._values.update(search_wait_s=2.0, search_interval_s=1.0)     # below the allowed minimum
+        service.settings._values.update(search_wait_s=2.0, search_interval_s=1.0, queue_timeout_min=0.1)     # below the allowed minimum
     service.start()
     simulator = Simulator(core, events, service, samples)
     print(f"TOKEN={service.token}", flush=True)

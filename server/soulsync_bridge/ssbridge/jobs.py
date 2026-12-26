@@ -799,7 +799,13 @@ class PlaylistEngine:
                 "state": "done", "match_path": record.get("final_path"),
                 "detail": "Downloaded" + (f" ({record['error']})" if record.get("error") else "")})
             return True
-        if status in (dl.FAILED, dl.REJECTED, dl.CANCELLED):
+        if status == dl.CANCELLED:
+            # Only the user cancels a download (in the app or in Nicotine+). That ends the song: no other source is
+            # tried, and this one isn't blocked, so "Retry failed" can use it again.
+            self.db.update("job_tracks", track["id"], {
+                "state": "cancelled", "download_id": None, "detail": record.get("error") or "Cancelled"})
+            return True
+        if status in (dl.FAILED, dl.REJECTED):
             self.db.block(record["user"], record["vpath"], record.get("error") or status)
             self._advance(track, record.get("error") or status, settings)
             return True

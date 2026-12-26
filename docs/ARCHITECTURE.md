@@ -141,7 +141,7 @@ The report travels with the job (`meta.import`, reduced to known fields; a repor
 
 Every playlist job starts with a **pre-download review**; there is no mode without one.
 
-**Approved sources.** `confirm` stores each song's listed sources (the chosen one and its fallbacks, at most `max_candidates`) as `meta.approved`. `sources.next_approved()`, called just before each download, picks the next source that is on this list and not blocklisted; there is no other way to start a playlist download. A confirmed job never searches: when no approved source is left the song is `failed`. A song that needs a new search moves to a follow-up review: *Check remaining songs*, *Find a source to review*, and *Retry failed* for songs without a usable approved source. So does a song confirmed by an older bridge, which recorded no list. In a song's candidate list (`GET …/candidates`), `order` is 0 for the chosen source, 1, 2, … for the fallbacks and `null` for sources that won't be used.
+**Approved sources.** `confirm` stores each song's listed sources (the chosen one and its fallbacks, at most `max_candidates`) as `meta.approved`. `sources.next_approved()`, called just before each download, picks the next source that is on this list and not blocklisted; there is no other way to start a playlist download. A confirmed job never searches: when no approved source is left the song is `failed`. Only a *failed* or *rejected* download leads to the next source. A download the user cancels (in the app or in Nicotine+) makes the song `cancelled`; its source isn't blocklisted, and *Retry failed* starts it again. A song that needs a new search moves to a follow-up review: *Check remaining songs*, *Find a source to review*, and *Retry failed* for songs without a usable approved source. So does a song confirmed by an older bridge, which recorded no list. In a song's candidate list (`GET …/candidates`), `order` is 0 for the chosen source, 1, 2, … for the fallbacks and `null` for sources that won't be used.
 
 Job status: `analyzing → review → (confirm) running → completed`, or `cancelled` from any of them. While *analyzing*, tracks go through the normal matching, searching and ranking (same code, same one-search-at-a-time pacing) but a *ready* track is never started. When no track is left to analyse the job is *review*.
 
@@ -159,7 +159,7 @@ Job status: `analyzing → review → (confirm) running → completed`, or `canc
 
 ## 7. Failure handling (playlist mode)
 
-Track states: `pending → existing (already in the library) | possible (user decides) | missing → searching → ready (→ waits for confirmation in review) → downloading → done | next candidate | not found | not checked | failed | skipped`. Downloads add `waiting_space` and `waiting_drive`.
+Track states: `pending → existing (already in the library) | possible (user decides) | missing → searching → ready (→ waits for confirmation in review) → downloading → done | next candidate | not found | not checked | failed | cancelled | skipped`. Downloads add `waiting_space` and `waiting_drive`.
 - A candidate fails on any of these: a Nicotine+ error status; staying queued longer than the timeout (default 10 min); stalling (default 3 min); the user going offline; failed verification; a duration mismatch.
 - A failed `(user, file)` is blocklisted permanently and never retried. A user with three or more failures is deprioritised. At most 2 candidates per user.
 - Up to `max_candidates` (default 5) are tried per track. Automated searches run one at a time, spaced 6 s apart, to respect Soulseek's rate limits.

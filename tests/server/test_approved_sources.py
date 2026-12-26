@@ -3,6 +3,7 @@
 import pytest
 
 from fakes import search_response
+from pynicotine.transfers import TransferStatus
 from ssbridge import downloads as dl
 from test_resilience import GB, MB, NEW_SONGS, answer, big, create, searching_tracks, states  # noqa: F401  pylint: disable=unused-import
 from test_service import confirm, run_engine
@@ -254,3 +255,60 @@ def test_a_cancelled_playlist_is_confirmed_again_before_it_downloads(env):
     review_again(env, job, "newcomer")
     run_engine(env, 3)
     assert len(users_tried(env)) == 1, "only the download from before the cancel"
+
+
+def no_other_source(env, job, state="cancelled"):
+    run_engine(env, 5)
+    assert users_tried(env) == ["user0"], "no other source may be tried"
+    assert states(env, job) == {state: 1}
+    assert not env.core.downloads.transfers and not env.service.db.job_downloads(job, dl.ACTIVE)
+    assert env.service.db.get_job(job)["status"] == "completed"
+
+
+@pytest.mark.parametrize("where", ["app", "app, transferring", "cancelled in Nicotine+", "removed in Nicotine+"])
+def test_a_download_the_user_cancels_is_not_replaced_by_a_fallback(env, where):
+    job = review(env)
+    confirm(env, job)
+    run_engine(env, 1)
+    record = env.service.db.job_downloads(job, dl.ACTIVE)[0]
+    transfer = env.core.downloads.transfers[record["user"] + record["vpath"]]
+    if where == "cancelled in Nicotine+":
+        env.core.downloads.fail(record["user"], record["vpath"], TransferStatus.CANCELLED)
+        run_engine(env, 1)
+        env.core.downloads.clear_downloads([transfer])
+    elif where == "removed in Nicotine+":
+        env.core.downloads.clear_downloads([transfer])
+    else:
+        if "transferring" in where:
+            env.core.downloads.progress(record["user"], record["vpath"], MB)
+            run_engine(env, 1)
+        body = env.api.call("POST", "/api/downloads/action", {"action": "cancel", "ids": [record["id"]]})[1]
+        assert body["results"][str(record["id"])] is True
+    no_other_source(env, job)
+    assert not env.service.db.is_blocked(record["user"], record["vpath"]), "the source did nothing wrong"
+
+
+def test_a_cancelled_song_leaves_the_other_songs_alone_and_can_be_retried(env):
+    job = review(env, songs=2)
+    confirm(env, job)
+    run_engine(env, 1)
+    first, second = env.service.db.job_tracks(job)
+    env.api.call("POST", "/api/downloads/action", {"action": "cancel", "ids": [first["download_id"]]})
+    run_engine(env, 2)
+    assert states(env, job) == {"cancelled": 1, "downloading": 1}
+    assert "follow_up" not in act(env, job, "retry_failed"), "its approved source is still usable"
+    run_engine(env, 1)
+    assert states(env, job) == {"downloading": 2}
+    retried = env.service.downloads.get(env.service.db.get_track(first["id"])["download_id"])
+    assert [retried["user"], retried["vpath"]] == list(first["meta"]["approved"][0])
+
+
+def test_a_fallback_the_user_cancels_ends_the_song_too(env):
+    job = review(env)
+    confirm(env, job)
+    run_engine(env, 1)
+    fail_download(env, job)
+    assert users_tried(env) == ["user0", "user1"]
+    env.api.call("POST", "/api/downloads/action", {"action": "cancel", "ids": [only_track(env, job)["download_id"]]})
+    run_engine(env, 5)
+    assert users_tried(env) == ["user0", "user1"] and states(env, job) == {"cancelled": 1}
