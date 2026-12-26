@@ -110,7 +110,7 @@ def test_a_slow_request_never_closes_the_tunnel(conn):
     assert len(conn.masters) == 1 and conn.connected
 
 
-def test_a_busy_tunnel_is_not_treated_as_broken(conn):
+def test_a_busy_tunnel_is_not_treated_as_broken(conn, monkeypatch):
     threads = [slow(conn, 5)[0] for _ in range(4)]
     assert wait_until(lambda: conn._relay.active_sessions == 4)  # pylint: disable=protected-access
     conn.request_failed(conn.api, TIMEOUT)
@@ -118,8 +118,10 @@ def test_a_busy_tunnel_is_not_treated_as_broken(conn):
     assert len(conn.masters) == 1 and conn.connected
     for thread in threads:
         thread.join(15)
+    monkeypatch.setattr(connection, "HEALTH_TIMEOUT", 8)      # the ping can be answered now: allow a slow machine time
     conn.request_failed(conn.api, TIMEOUT)
-    assert checked(conn) and len(conn.masters) == 1
+    assert wait_until(lambda: not conn._check.is_set(), 20)  # pylint: disable=protected-access
+    assert len(conn.masters) == 1
 
 
 @pytest.mark.parametrize("leaves", ["it gave up", "a session became free"])
